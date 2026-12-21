@@ -1,0 +1,366 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <meta name="theme-color" content="#00b478" />
+  <title>Krikbuzz Live · Live Cricket Scores, AI Commentary &amp; Match Centre</title>
+  <link rel="manifest" href="/manifest.webmanifest" />
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&display=swap" rel="stylesheet" />
+  <link rel="stylesheet" href="/styles.css" />
+</head>
+<body>
+  <!-- Broadcast Header -->
+  <header class="topbar" role="banner">
+    <div class="topbar-inner">
+      <div class="brand">
+        <div class="logo-mark" aria-hidden="true">K</div>
+        <div>
+          <div class="brand-name">krikbuzz<span>live</span></div>
+          <div class="brand-sub">Match Centre</div>
+        </div>
+      </div>
+
+      <div class="topbar-actions">
+        <button id="notifBtn" class="icon-btn" type="button" title="Wicket push alerts" aria-label="Toggle wicket push notifications">
+          <span id="notifIcon">🔕</span>
+        </button>
+        <div id="connPill" class="conn-pill connecting" role="status" aria-live="polite" title="WebSocket status">
+          <span class="dot"></span>
+          <span id="connText">Connecting</span>
+        </div>
+        <button id="authBtn" class="btn btn-primary btn-sm" type="button">Sign in</button>
+      </div>
+    </div>
+  </header>
+
+  <!-- Live Matches Strip -->
+  <div class="matches-strip-wrap">
+    <div class="matches-strip" id="matchTabs" aria-label="Live matches"></div>
+  </div>
+
+  <main class="container" role="main">
+    <!-- Offline banner -->
+    <div id="offlineBanner" class="banner banner-warn hidden" role="alert">
+      You are offline — showing your last cached scorecard. Missed deliveries will replay automatically when you reconnect.
+    </div>
+
+    <!-- Event Flash Toast (FOUR / SIX / WICKET) -->
+    <div id="eventFlash" class="event-flash hidden" role="status" aria-live="assertive"></div>
+
+    <!-- Hero Match Scoreboard -->
+    <section class="scoreboard card" aria-label="Live scoreboard">
+      <div class="sb-meta-row">
+        <div class="sb-series">
+          <span class="live-chip"><span class="pulse"></span> <span id="matchStatusBadge">LIVE</span></span>
+          <span id="matchTitle" class="sb-title">Loading match...</span>
+        </div>
+        <div class="sb-venue" id="matchVenue"></div>
+      </div>
+
+      <div class="sb-main" aria-live="polite" aria-atomic="true">
+        <div class="sb-teams">
+          <!-- Team 1 Row -->
+          <div class="team-row active-team" id="teamARow">
+            <div class="team-id">
+              <div class="team-crest crest-ind" id="crestA">IND</div>
+              <div>
+                <div class="team-name" id="teamAName">India</div>
+                <div class="team-tag" id="teamATag">Batting</div>
+              </div>
+            </div>
+            <div class="team-score">
+              <span class="score-num" id="scoreRuns">0</span><span class="score-sep">/</span><span class="score-num" id="scoreWickets">0</span>
+              <span class="score-ov">(<span id="scoreOvers">0.0</span>)</span>
+            </div>
+          </div>
+
+          <!-- Team 2 Row -->
+          <div class="team-row" id="teamBRow">
+            <div class="team-id">
+              <div class="team-crest crest-aus" id="crestB">AUS</div>
+              <div>
+                <div class="team-name" id="teamBName">Australia</div>
+                <div class="team-tag" id="teamBTag">Yet to bat</div>
+              </div>
+            </div>
+            <div class="team-score secondary-score" id="teamBScore">Yet to bat</div>
+          </div>
+        </div>
+
+        <div class="sb-rates">
+          <div class="rate-stat">
+            <span class="rate-label">CRR</span>
+            <span class="rate-val" id="scoreCrr">0.00</span>
+          </div>
+          <div class="rate-stat" id="targetBox" style="display:none">
+            <span class="rate-label">Target</span>
+            <span class="rate-val" id="scoreTarget">--</span>
+          </div>
+          <div class="rate-stat" id="rrrBox" style="display:none">
+            <span class="rate-label">RRR</span>
+            <span class="rate-val" id="scoreRrr">--</span>
+          </div>
+          <div class="rate-stat">
+            <span class="rate-label">Watching</span>
+            <span class="rate-val" id="clientsBadge">1</span>
+          </div>
+        </div>
+      </div>
+
+      <div class="sb-status-bar">
+        <span id="statusText" class="status-line">Waiting for first delivery...</span>
+        <span class="sync-note" id="seqBadge" title="Latest persisted delivery sequence">Ball #0</span>
+      </div>
+
+      <!-- Real Computed Win Probability Meter -->
+      <div class="win-prob" aria-label="Live win probability computed from match state">
+        <div class="wp-labels">
+          <span id="wpLeftLabel">IND 50%</span>
+          <span class="wp-mid">Win Probability</span>
+          <span id="wpRightLabel">AUS 50%</span>
+        </div>
+        <div class="wp-track">
+          <div class="wp-bar-a" id="wpBarA" style="width:50%"></div>
+          <div class="wp-bar-b" id="wpBarB" style="width:50%"></div>
+        </div>
+      </div>
+
+      <!-- Recent Balls Strip -->
+      <div class="recent-strip" aria-label="Recent deliveries">
+        <span class="strip-label">This spell</span>
+        <div id="recentPills" class="pills-row"></div>
+      </div>
+
+      <!-- Admin Simulator Controls (visible only to admin role) -->
+      <div id="adminControls" class="admin-bar hidden" aria-label="Admin simulation controls">
+        <span class="admin-label">Admin Control:</span>
+        <button class="chip-btn" data-sim='{"runs":0}' type="button">Dot</button>
+        <button class="chip-btn" data-sim='{"runs":1}' type="button">+1</button>
+        <button class="chip-btn chip-four" data-sim='{"runs":4}' type="button">4</button>
+        <button class="chip-btn chip-six" data-sim='{"runs":6}' type="button">6</button>
+        <button class="chip-btn chip-wicket" data-sim='{"wicket":true}' type="button">Wicket</button>
+        <button class="chip-btn" data-sim='{"extraType":"WD"}' type="button">Wide</button>
+        <button class="chip-btn" data-sim='{"extraType":"NB","runs":1}' type="button">No Ball</button>
+        <button class="chip-btn" data-sim='{}' type="button">Auto Ball</button>
+      </div>
+    </section>
+
+    <!-- Innings Summary Banner (G2) -->
+    <section id="summaryCard" class="card summary-card hidden" aria-label="AI Innings Highlights">
+      <div class="card-header">
+        <h2>Innings Highlights</h2>
+        <span class="pill">AI Summary</span>
+      </div>
+      <pre id="summaryText" class="summary-text"></pre>
+    </section>
+
+    <!-- Broadcast Workspace: Main Left Column + Sticky Interactive Right Rail on Desktop -->
+    <div class="workspace-grid">
+      <!-- LEFT COLUMN: Match Content -->
+      <div class="main-col">
+        <!-- Mobile Tab Switcher (shows all sections on mobile) -->
+        <nav class="tab-nav mobile-only" role="tablist" aria-label="Match centre sections">
+          <button class="tab-btn active" role="tab" aria-selected="true" data-tab="feed">Live</button>
+          <button class="tab-btn" role="tab" aria-selected="false" data-tab="scorecard">Card</button>
+          <button class="tab-btn" role="tab" aria-selected="false" data-tab="predict">Predict</button>
+          <button class="tab-btn" role="tab" aria-selected="false" data-tab="chat">Chat</button>
+          <button class="tab-btn" role="tab" aria-selected="false" data-tab="ask">Ask AI</button>
+        </nav>
+
+        <!-- On-Crease Spotlight + Over Chart -->
+        <section id="spotlightSection" class="spotlight-grid">
+          <div class="card mini-card">
+            <div class="mini-label">At the Crease</div>
+            <div id="onCreaseBody" class="mini-body"><span class="muted">Awaiting delivery...</span></div>
+          </div>
+          <div class="card mini-card">
+            <div class="mini-label">Current Bowler</div>
+            <div id="currentBowlerBody" class="mini-body"><span class="muted">Awaiting delivery...</span></div>
+          </div>
+        </section>
+
+        <!-- Real Over-by-Over Runs Chart (Manhattan) -->
+        <section id="manhattanCard" class="card">
+          <div class="card-header">
+            <h2>Runs Per Over</h2>
+            <span class="muted" id="manhattanSub">Current innings</span>
+          </div>
+          <div id="manhattanChart" class="manhattan-chart" role="img" aria-label="Over by over runs chart">
+            <div class="empty-state compact">Chart builds automatically as overs progress.</div>
+          </div>
+        </section>
+
+        <!-- Ball-by-Ball Commentary -->
+        <section id="panel-feed" class="card tab-panel active" role="tabpanel">
+          <div class="card-header">
+            <h2>Ball-by-Ball Commentary</h2>
+            <span class="muted" id="ballCount">0 deliveries</span>
+          </div>
+          <div id="ballFeed" class="ball-feed">
+            <div class="empty-state">Waiting for live deliveries...</div>
+          </div>
+        </section>
+
+        <!-- Full Scorecard -->
+        <section id="panel-scorecard" class="card tab-panel desktop-always" role="tabpanel">
+          <div class="card-header">
+            <h2>Match Scorecard</h2>
+            <span class="muted" id="scExtras">Extras: 0</span>
+          </div>
+          <div class="table-wrap">
+            <table class="stat-table" aria-label="Batting scorecard">
+              <thead><tr><th>Batter</th><th>R</th><th>B</th><th>4s</th><th>6s</th><th>SR</th></tr></thead>
+              <tbody id="battersBody"><tr><td colspan="6" class="muted">No batting data yet</td></tr></tbody>
+            </table>
+          </div>
+          <div class="divider"></div>
+          <div class="table-wrap">
+            <table class="stat-table" aria-label="Bowling scorecard">
+              <thead><tr><th>Bowler</th><th>O</th><th>R</th><th>W</th><th>Econ</th></tr></thead>
+              <tbody id="bowlersBody"><tr><td colspan="5" class="muted">No bowling data yet</td></tr></tbody>
+            </table>
+          </div>
+        </section>
+      </div>
+
+      <!-- RIGHT COLUMN: Sticky Live Fan Hub (Chat / Predict / Leaderboard / Ask AI) -->
+      <aside class="rail-col" aria-label="Live fan hub">
+        <nav class="rail-tabs desktop-only" role="tablist" aria-label="Fan hub tabs">
+          <button class="rail-tab active" role="tab" data-rail="chat">Chat</button>
+          <button class="rail-tab" role="tab" data-rail="predict">Predict</button>
+          <button class="rail-tab" role="tab" data-rail="leaderboard">Ranks</button>
+          <button class="rail-tab" role="tab" data-rail="ask">Ask AI</button>
+        </nav>
+
+        <!-- Fan Chat -->
+        <section id="panel-chat" class="card rail-panel active tab-panel" role="tabpanel">
+          <div class="card-header">
+            <h2>Fan Chat</h2>
+            <span class="muted">Moderated · 5/10s</span>
+          </div>
+          <div id="chatMessages" class="chat-messages" aria-live="polite">
+            <div class="empty-state">No messages yet. Start the conversation!</div>
+          </div>
+          <div id="chatFeedback" class="feedback hidden" role="alert"></div>
+          <form id="chatForm" class="chat-form">
+            <input id="chatInput" type="text" maxlength="400" placeholder="Join the live chat..." aria-label="Chat message" autocomplete="off" />
+            <button class="btn btn-primary" type="submit">Send</button>
+          </form>
+        </section>
+
+        <!-- Predictions -->
+        <section id="panel-predict" class="card rail-panel tab-panel" role="tabpanel">
+          <div class="card-header">
+            <h2>Over Predictor</h2>
+            <span class="pill" id="predTargetOver">Over --</span>
+          </div>
+          <p class="muted">Predict total runs for the next over before it begins. <strong>+10</strong> exact · <strong>+3</strong> adjacent.</p>
+
+          <div class="bucket-grid">
+            <button class="bucket-btn" data-bucket="0-5" type="button">
+              <span class="bucket-range">0-5</span>
+              <span class="bucket-sub">Tight</span>
+            </button>
+            <button class="bucket-btn" data-bucket="6-10" type="button">
+              <span class="bucket-range">6-10</span>
+              <span class="bucket-sub">Steady</span>
+            </button>
+            <button class="bucket-btn" data-bucket="11+" type="button">
+              <span class="bucket-range">11+</span>
+              <span class="bucket-sub">Big over</span>
+            </button>
+          </div>
+          <div id="predFeedback" class="feedback hidden" role="status"></div>
+
+          <div class="divider"></div>
+          <h3>Your Picks</h3>
+          <div id="myPredList" class="pred-list">
+            <div class="empty-state compact">Sign in to lock in over predictions.</div>
+          </div>
+        </section>
+
+        <!-- Leaderboard -->
+        <section id="panel-leaderboard" class="card rail-panel tab-panel" role="tabpanel">
+          <div class="card-header">
+            <h2>Leaderboard</h2>
+            <button id="refreshLbBtn" class="btn btn-ghost btn-sm" type="button">Refresh</button>
+          </div>
+          <div class="table-wrap">
+            <table class="stat-table" aria-label="Prediction leaderboard">
+              <thead><tr><th>#</th><th>Fan</th><th>Pts</th><th>Ex</th><th>Adj</th><th>Acc</th></tr></thead>
+              <tbody id="leaderboardBody"><tr><td colspan="6" class="empty-state compact">No scored predictions yet.</td></tr></tbody>
+            </table>
+          </div>
+        </section>
+
+        <!-- Ask the Match (AI + Voice Bonus) -->
+        <section id="panel-ask" class="card rail-panel tab-panel" role="tabpanel">
+          <div class="card-header">
+            <h2>Ask the Match</h2>
+            <span class="pill" id="aiProviderBadge">grounded</span>
+          </div>
+          <p class="muted">Answers strictly from the live scorecard data. Never invents stats.</p>
+
+          <div class="quick-prompts">
+            <button class="chip-btn" data-ask="Who is the top scorer?" type="button">Top scorer?</button>
+            <button class="chip-btn" data-ask="What is the score and run rate?" type="button">Score &amp; CRR?</button>
+            <button class="chip-btn" data-ask="Who is the best bowler?" type="button">Best bowler?</button>
+            <button class="chip-btn" data-ask="How many fours and sixes?" type="button">Boundaries?</button>
+          </div>
+
+          <div id="askHistory" class="ask-history" aria-live="polite">
+            <div class="empty-state compact">Ask a question or tap the mic to speak.</div>
+          </div>
+
+          <form id="askForm" class="chat-form">
+            <button id="voiceBtn" class="icon-btn mic-btn" type="button" title="Voice Ask" aria-label="Ask with voice">🎤</button>
+            <input id="askInput" type="text" maxlength="300" placeholder="Ask about the match..." aria-label="Ask the match question" autocomplete="off" />
+            <button class="btn btn-primary" type="submit">Ask</button>
+          </form>
+        </section>
+      </aside>
+    </div>
+  </main>
+
+  <!-- Auth Modal -->
+  <div id="authModal" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="authModalTitle">
+    <div class="modal-backdrop" id="authBackdrop"></div>
+    <div class="modal-box card">
+      <div class="card-header">
+        <h2 id="authModalTitle">Sign in to Krikbuzz Live</h2>
+        <button id="closeAuthBtn" class="icon-btn" type="button" aria-label="Close modal">✕</button>
+      </div>
+      <div class="auth-toggle">
+        <button id="modeLoginBtn" class="tab-btn active" type="button">Login</button>
+        <button id="modeSignupBtn" class="tab-btn" type="button">Sign Up</button>
+      </div>
+      <form id="authForm" class="stack-form">
+        <div id="nameGroup" class="hidden">
+          <label for="authName">Full Name</label>
+          <input id="authName" type="text" placeholder="Your name" />
+        </div>
+        <div>
+          <label for="authEmail">Email</label>
+          <input id="authEmail" type="email" required placeholder="fan@krikbuzz.live" />
+        </div>
+        <div>
+          <label for="authPassword">Password</label>
+          <input id="authPassword" type="password" required minlength="6" placeholder="••••••" />
+        </div>
+        <div id="authError" class="feedback feedback-err hidden" role="alert"></div>
+        <button id="authSubmitBtn" class="btn btn-primary" type="submit">Login</button>
+      </form>
+      <div class="test-logins muted">
+        <div><strong>Evaluator test accounts:</strong></div>
+        <div>Fan: <code>fan@krikbuzz.live</code> / <code>Fan@123</code></div>
+        <div>Admin: <code>admin@krikbuzz.live</code> / <code>Admin@123</code></div>
+      </div>
+    </div>
+  </div>
+
+  <script src="/app.js" defer></script>
+</body>
+</html>

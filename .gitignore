@@ -1,0 +1,12 @@
+target/
+data/
+.env
+*.log
+.idea/
+*.iml
+.vscode/
+.DS_Store
+Thumbs.db
+
+# Personal learning notes & task logs (kept local only)
+personal-notes/
