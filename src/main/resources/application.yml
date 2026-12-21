@@ -36,12 +36,13 @@ krikbuzz:
     enabled: ${REDIS_ENABLED:false}
   ai:
     gemini-api-key: ${GEMINI_API_KEY:}
-    gemini-model: ${GEMINI_MODEL:gemini-2.0-flash}
+    gemini-model: ${GEMINI_MODEL:gemini-3.6-flash}
     groq-api-key: ${GROQ_API_KEY:}
     groq-model: ${GROQ_MODEL:llama-3.1-8b-instant}
     openrouter-api-key: ${OPENROUTER_API_KEY:}
     openrouter-model: ${OPENROUTER_MODEL:meta-llama/llama-3.1-8b-instruct:free}
     timeout-ms: ${AI_TIMEOUT_MS:4500}
+    commentary-max-per-minute: ${AI_COMMENTARY_MAX_PER_MIN:10}
   admin:
     email: ${ADMIN_EMAIL:admin@krikbuzz.live}
     password: ${ADMIN_PASSWORD:Admin@123}

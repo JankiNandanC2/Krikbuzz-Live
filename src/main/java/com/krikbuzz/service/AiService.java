@@ -15,25 +15,24 @@ import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
 import java.time.Duration;
 import java.util.*;
+import java.util.concurrent.ConcurrentLinkedDeque;
 import java.util.regex.Pattern;
 
 /**
  * Grounded AI Service for:
- *  - Ball-by-ball commentary (strictly from ball JSON only)
- *  - "Ask the match" Q&A (strictly from stored scorecard facts, refuses unanswerable questions)
- *  - Chat moderation (blocks abusive / hateful / spam content)
+ *  - Ball-by-ball commentary (strictly from ball JSON only, rate-limited for free tier)
+ *  - "Ask the match" Q&A (strictly from stored scorecard facts, player-name match before generic words)
+ *  - Chat moderation (blocks abusive content without false-positive blocking normal cricket words)
  *  - Innings summary with 3 highlights (G2)
- *
- * Supports Gemini, Groq, and OpenRouter when any API key is configured.
- * Seamlessly falls back to a deterministic, strictly data-grounded engine if no key is set or LLM fails.
  */
 @Service
 public class AiService {
 
     private static final Logger log = LoggerFactory.getLogger(AiService.class);
 
+    // Avoid false positives on normal cricket chat ("die", "mc", "bc", "MCG", "pitch dying", etc.)
     private static final Pattern ABUSIVE_PATTERN = Pattern.compile(
-            "\\b(idiot|stupid|moron|loser|shut\\s*up|hate\\s+you|kill\\s+yourself|die|bastard|asshole|bitch|fuck|fucking|shit|dick|slut|whore|chutiya|madarchod|behenchod|bhosdike|mc|bc|gandu|harami|scam|spam\\s*link|free\\s*crypto)\\b",
+            "\\b(idiot|stupid|moron|loser|shut\\s*up|hate\\s+you|kill\\s+yourself|bastard|asshole|bitch|fuck|fucking|shit|dick|slut|whore|chutiya|madarchod|behenchod|bhosdike|gandu|harami|scam|spam\\s*link|free\\s*crypto)\\b",
             Pattern.CASE_INSENSITIVE
     );
 
@@ -46,16 +45,19 @@ public class AiService {
     private final String openRouterKey;
     private final String openRouterModel;
     private final Duration timeout;
+    private final int maxCommentaryPerMinute;
+    private final Deque<Long> commentaryCallTimes = new ConcurrentLinkedDeque<>();
 
     public AiService(
             ObjectMapper mapper,
             @Value("${krikbuzz.ai.gemini-api-key:}") String geminiKey,
-            @Value("${krikbuzz.ai.gemini-model:gemini-2.0-flash}") String geminiModel,
+            @Value("${krikbuzz.ai.gemini-model:gemini-3.6-flash}") String geminiModel,
             @Value("${krikbuzz.ai.groq-api-key:}") String groqKey,
             @Value("${krikbuzz.ai.groq-model:llama-3.1-8b-instant}") String groqModel,
             @Value("${krikbuzz.ai.openrouter-api-key:}") String openRouterKey,
             @Value("${krikbuzz.ai.openrouter-model:meta-llama/llama-3.1-8b-instruct:free}") String openRouterModel,
-            @Value("${krikbuzz.ai.timeout-ms:4500}") long timeoutMs) {
+            @Value("${krikbuzz.ai.timeout-ms:4500}") long timeoutMs,
+            @Value("${krikbuzz.ai.commentary-max-per-minute:10}") int maxCommentaryPerMinute) {
         this.mapper = mapper;
         this.geminiKey = trim(geminiKey);
         this.geminiModel = geminiModel;
@@ -64,6 +66,7 @@ public class AiService {
         this.openRouterKey = trim(openRouterKey);
         this.openRouterModel = openRouterModel;
         this.timeout = Duration.ofMillis(Math.max(1000, timeoutMs));
+        this.maxCommentaryPerMinute = Math.max(1, maxCommentaryPerMinute);
         this.httpClient = HttpClient.newBuilder().connectTimeout(this.timeout).build();
     }
 
@@ -74,11 +77,27 @@ public class AiService {
         return "deterministic-grounded";
     }
 
+    public boolean allowCommentaryLlmCall() {
+        long now = System.currentTimeMillis();
+        long cutoff = now - 60_000L;
+        synchronized (commentaryCallTimes) {
+            while (!commentaryCallTimes.isEmpty() && commentaryCallTimes.peekFirst() < cutoff) {
+                commentaryCallTimes.pollFirst();
+            }
+            if (commentaryCallTimes.size() >= maxCommentaryPerMinute) {
+                return false;
+            }
+            commentaryCallTimes.addLast(now);
+            return true;
+        }
+    }
+
     /**
      * Generates a single crisp line of commentary grounded strictly in the ball event data.
+     * Rate-limited to protect free-tier LLM quotas.
      */
     public String generateCommentary(BallEvent ball, int teamRuns, int teamWickets) {
-        if (hasLlm()) {
+        if (hasLlm() && allowCommentaryLlmCall()) {
             try {
                 String system = "You are a live cricket commentator. Write EXACTLY one energetic sentence (max 22 words). " +
                         "Use ONLY the facts provided in the JSON. Never invent player history, speeds, distances, or stats not in the JSON.";
@@ -93,8 +112,9 @@ public class AiService {
                 if (reply != null && !reply.isBlank()) {
                     return singleLine(reply, 240);
                 }
+                log.warn("LLM commentary returned empty reply (provider={})", activeProvider());
             } catch (Exception e) {
-                log.debug("LLM commentary fallback: {}", e.getMessage());
+                log.warn("LLM commentary failed (provider={}), using grounded fallback: {}", activeProvider(), e.getMessage());
             }
         }
         return deterministicCommentary(ball, teamRuns, teamWickets);
@@ -133,7 +153,6 @@ public class AiService {
 
     /**
      * Strictly grounded Q&A from computed match scorecard snapshot.
-     * Refuses questions outside the match data without inventing stats.
      */
     public String askTheMatch(CricketMatch match, Map<String, Object> scorecard, String question) {
         if (question == null || question.isBlank()) {
@@ -154,8 +173,9 @@ public class AiService {
                 if (reply != null && !reply.isBlank()) {
                     return reply.trim();
                 }
+                log.warn("LLM ask returned empty reply (provider={})", activeProvider());
             } catch (Exception e) {
-                log.debug("LLM ask fallback: {}", e.getMessage());
+                log.warn("LLM ask failed (provider={}), using grounded fallback: {}", activeProvider(), e.getMessage());
             }
         }
         return deterministicAsk(match, scorecard, q);
@@ -168,7 +188,6 @@ public class AiService {
         Map<String, Object> inn2 = (Map<String, Object>) scorecard.get("innings2");
         Map<String, Object> active = match.getCurrentInnings() == 1 ? inn1 : inn2;
 
-        // Collect all batters & bowlers across both innings
         List<Map<String, Object>> allBatters = new ArrayList<>();
         allBatters.addAll((List<Map<String, Object>>) inn1.getOrDefault("batters", List.of()));
         allBatters.addAll((List<Map<String, Object>>) inn2.getOrDefault("batters", List.of()));
@@ -177,7 +196,7 @@ public class AiService {
         allBowlers.addAll((List<Map<String, Object>>) inn1.getOrDefault("bowlers", List.of()));
         allBowlers.addAll((List<Map<String, Object>>) inn2.getOrDefault("bowlers", List.of()));
 
-        // Explicitly refuse out-of-scope questions
+        // Refuse out-of-scope questions first
         if (ql.contains("weather") || ql.contains("rain") || ql.contains("toss") || ql.contains("umpire")
                 || ql.contains("career") || ql.contains("world cup") || ql.contains("who will win")
                 || ql.contains("predict") || ql.contains("pitch") || ql.contains("stadium capacity")
@@ -185,13 +204,37 @@ public class AiService {
             return "I can only answer using the live match data available here, and that information isn't in the stored match feed.";
         }
 
+        // Check player-specific names BEFORE generic keywords like "score" (e.g., "What did Kohli score?")
+        for (Map<String, Object> b : allBatters) {
+            String name = String.valueOf(b.get("name"));
+            String last = name.contains(" ") ? name.substring(name.lastIndexOf(' ') + 1) : name;
+            if (containsWord(ql, name.toLowerCase(Locale.ROOT)) || containsWord(ql, last.toLowerCase(Locale.ROOT))) {
+                return String.format("%s has scored %d runs off %d ball%s (%d fours, %d sixes, SR %s)%s.",
+                        name, ((Number) b.get("runs")).intValue(),
+                        ((Number) b.get("balls")).intValue(),
+                        ((Number) b.get("balls")).intValue() == 1 ? "" : "s",
+                        ((Number) b.get("fours")).intValue(), ((Number) b.get("sixes")).intValue(),
+                        b.get("strikeRate"), Boolean.TRUE.equals(b.get("out")) ? " [out]" : " [not out]");
+            }
+        }
+        for (Map<String, Object> bw : allBowlers) {
+            String name = String.valueOf(bw.get("name"));
+            String last = name.contains(" ") ? name.substring(name.lastIndexOf(' ') + 1) : name;
+            if (containsWord(ql, name.toLowerCase(Locale.ROOT)) || containsWord(ql, last.toLowerCase(Locale.ROOT))) {
+                return String.format("%s has bowling figures of %d/%d in %s overs (economy %s).",
+                        name, ((Number) bw.get("wickets")).intValue(), ((Number) bw.get("runs")).intValue(),
+                        bw.get("overs"), bw.get("economy"));
+            }
+        }
+
         if (ql.contains("top scorer") || ql.contains("highest scorer") || ql.contains("most runs") || ql.contains("leading scorer")) {
             if (allBatters.isEmpty()) return "No deliveries have been recorded yet, so there is no top scorer yet.";
             Map<String, Object> top = allBatters.stream()
                     .max(Comparator.comparingInt(b -> ((Number) b.get("runs")).intValue()))
                     .orElse(null);
-            return String.format("The top scorer so far is %s with %d runs off %d balls (%d fours, %d sixes, SR %s).",
-                    top.get("name"), ((Number) top.get("runs")).intValue(), ((Number) top.get("balls")).intValue(),
+            int bFaced = ((Number) top.get("balls")).intValue();
+            return String.format("The top scorer so far is %s with %d runs off %d ball%s (%d fours, %d sixes, SR %s).",
+                    top.get("name"), ((Number) top.get("runs")).intValue(), bFaced, bFaced == 1 ? "" : "s",
                     ((Number) top.get("fours")).intValue(), ((Number) top.get("sixes")).intValue(), top.get("strikeRate"));
         }
 
@@ -209,7 +252,7 @@ public class AiService {
         if (ql.contains("six") || ql.contains("four") || ql.contains("boundar")) {
             int f = ((Number) inn1.get("fours")).intValue() + ((Number) inn2.get("fours")).intValue();
             int s = ((Number) inn1.get("sixes")).intValue() + ((Number) inn2.get("sixes")).intValue();
-            return String.format("Across the current match cycle there have been %d fours and %d sixes (%d boundaries total).", f, s, f + s);
+            return String.format("Across the current match there have been %d fours and %d sixes (%d boundaries total).", f, s, f + s);
         }
 
         if (ql.contains("run rate") || ql.contains("crr") || ql.contains("rrr") || ql.contains("required")) {
@@ -239,34 +282,12 @@ public class AiService {
                     scorecard.get("runRate"), scorecard.get("statusText"));
         }
 
-        // Check if asking about a specific player by name
-        for (Map<String, Object> b : allBatters) {
-            String name = String.valueOf(b.get("name"));
-            String last = name.contains(" ") ? name.substring(name.lastIndexOf(' ') + 1) : name;
-            if (ql.contains(name.toLowerCase(Locale.ROOT)) || ql.contains(last.toLowerCase(Locale.ROOT))) {
-                return String.format("%s has scored %d runs off %d balls (%d fours, %d sixes, SR %s)%s.",
-                        name, ((Number) b.get("runs")).intValue(), ((Number) b.get("balls")).intValue(),
-                        ((Number) b.get("fours")).intValue(), ((Number) b.get("sixes")).intValue(),
-                        b.get("strikeRate"), Boolean.TRUE.equals(b.get("out")) ? " [out]" : " [not out]");
-            }
-        }
-        for (Map<String, Object> bw : allBowlers) {
-            String name = String.valueOf(bw.get("name"));
-            String last = name.contains(" ") ? name.substring(name.lastIndexOf(' ') + 1) : name;
-            if (ql.contains(name.toLowerCase(Locale.ROOT)) || ql.contains(last.toLowerCase(Locale.ROOT))) {
-                return String.format("%s has bowling figures of %d/%d in %s overs (economy %s).",
-                        name, ((Number) bw.get("wickets")).intValue(), ((Number) bw.get("runs")).intValue(),
-                        bw.get("overs"), bw.get("economy"));
-            }
-        }
-
         return "I can only answer using the live match data available here, and that information isn't in the stored match feed. Try asking about the score, top scorer, best bowler, run rate, boundaries, or target.";
     }
 
     /**
      * Generates a 3-highlight innings summary when an innings ends (G2).
      */
-    @SuppressWarnings("unchecked")
     public String generateInningsSummary(CricketMatch match, int inningsNum, Map<String, Object> innStats) {
         if (hasLlm()) {
             try {
@@ -276,11 +297,16 @@ public class AiService {
                 if (reply != null && !reply.isBlank()) {
                     return reply.trim();
                 }
+                log.warn("LLM innings summary returned empty reply (provider={})", activeProvider());
             } catch (Exception e) {
-                log.debug("LLM innings summary fallback: {}", e.getMessage());
+                log.warn("LLM innings summary failed (provider={}), using grounded fallback: {}", activeProvider(), e.getMessage());
             }
         }
+        return deterministicInningsSummary(inningsNum, innStats);
+    }
 
+    @SuppressWarnings("unchecked")
+    public String deterministicInningsSummary(int inningsNum, Map<String, Object> innStats) {
         String team = String.valueOf(innStats.get("teamShort"));
         int runs = ((Number) innStats.get("runs")).intValue();
         int wkts = ((Number) innStats.get("wickets")).intValue();
@@ -312,22 +338,22 @@ public class AiService {
         if (text == null || text.isBlank()) {
             return new ModerationResult(false, "Message cannot be empty.");
         }
-        // Fast deterministic guardrail first (zero latency, catches obvious slurs/abuse)
         if (ABUSIVE_PATTERN.matcher(text).find()) {
             return new ModerationResult(false, "Message blocked by AI moderation: abusive or inappropriate language detected.");
         }
-        // Optional LLM check for subtle harassment/toxicity
         if (hasLlm()) {
             try {
                 String system = "You are a strict chat moderator for a family-friendly live cricket fan chat. " +
                         "Reply ONLY with 'ALLOW' if safe or 'BLOCK: <short reason>' if the message contains hate speech, abuse, threats, slurs, harassment, or spam.";
                 String reply = callLlm(system, "Message: " + text);
-                if (reply != null && reply.trim().toUpperCase(Locale.ROOT).startsWith("BLOCK")) {
+                if (reply == null || reply.isBlank()) {
+                    log.warn("LLM moderation returned empty reply (provider={})", activeProvider());
+                } else if (reply.trim().toUpperCase(Locale.ROOT).startsWith("BLOCK")) {
                     String reason = reply.contains(":") ? reply.substring(reply.indexOf(':') + 1).trim() : "Inappropriate content";
                     return new ModerationResult(false, "Message blocked by AI moderation: " + reason);
                 }
             } catch (Exception e) {
-                log.debug("LLM moderation fallback (allowed by rule check): {}", e.getMessage());
+                log.warn("LLM moderation failed (provider={}), allowing after rule check: {}", activeProvider(), e.getMessage());
             }
         }
         return new ModerationResult(true, null);
@@ -366,7 +392,7 @@ public class AiService {
                 .build();
         HttpResponse<String> resp = httpClient.send(req, HttpResponse.BodyHandlers.ofString());
         if (resp.statusCode() >= 300) {
-            throw new IllegalStateException("Gemini HTTP " + resp.statusCode());
+            throw new IllegalStateException("Gemini HTTP " + resp.statusCode() + " (model=" + geminiModel + ")");
         }
         JsonNode root = mapper.readTree(resp.body());
         return root.path("candidates").path(0).path("content").path("parts").path(0).path("text").asText(null);
@@ -392,10 +418,14 @@ public class AiService {
                 .build();
         HttpResponse<String> resp = httpClient.send(req, HttpResponse.BodyHandlers.ofString());
         if (resp.statusCode() >= 300) {
-            throw new IllegalStateException("LLM HTTP " + resp.statusCode());
+            throw new IllegalStateException("LLM HTTP " + resp.statusCode() + " (model=" + model + ")");
         }
         JsonNode root = mapper.readTree(resp.body());
         return root.path("choices").path(0).path("message").path("content").asText(null);
+    }
+
+    private static boolean containsWord(String text, String phrase) {
+        return Pattern.compile("\\b" + Pattern.quote(phrase) + "\\b", Pattern.CASE_INSENSITIVE).matcher(text).find();
     }
 
     private String singleLine(String s, int maxLen) {

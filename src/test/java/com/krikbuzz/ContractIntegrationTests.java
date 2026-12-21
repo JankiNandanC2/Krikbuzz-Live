@@ -168,6 +168,60 @@ class ContractIntegrationTests {
             assertTrue(receivedSeqs.get(i) > 1);
             if (i > 0) assertTrue(receivedSeqs.get(i) > receivedSeqs.get(i - 1));
         }
+
+        // 10. Evaluation Realtime Test: 50 concurrent WS clients receive live ball within 1 second
+        int clientCount = 50;
+        java.util.concurrent.CountDownLatch latch = new java.util.concurrent.CountDownLatch(clientCount);
+        List<WebSocketSession> clients = new ArrayList<>(clientCount);
+        int currentSeq = prevSeq;
+
+        for (int i = 0; i < clientCount; i++) {
+            WebSocketSession ws = wsClient.execute(new TextWebSocketHandler() {
+                @Override
+                protected void handleTextMessage(WebSocketSession s, TextMessage message) throws Exception {
+                    JsonNode node = mapper.readTree(message.getPayload());
+                    if ("ball".equals(node.path("type").asText()) && node.get("seq").asInt() > currentSeq) {
+                        latch.countDown();
+                    }
+                }
+            }, "ws://localhost:" + port + "/ws?matchId=demo&since=" + currentSeq).get(5, TimeUnit.SECONDS);
+            clients.add(ws);
+        }
+
+        long startMs = System.currentTimeMillis();
+        ResponseEntity<JsonNode> liveSim = rest.exchange(
+                url("/api/matches/demo/simulate"), HttpMethod.POST,
+                new HttpEntity<>(Map.of("runs", 6), adminHeaders), JsonNode.class);
+        assertEquals(HttpStatus.OK, liveSim.getStatusCode());
+
+        boolean allReceived = latch.await(1000, TimeUnit.MILLISECONDS);
+        long elapsedMs = System.currentTimeMillis() - startMs;
+
+        for (WebSocketSession ws : clients) {
+            try { ws.close(); } catch (Exception ignored) {}
+        }
+        assertTrue(allReceived, "All 50 WS clients must receive the live ball within 1s (remaining=" + latch.getCount() + ", elapsed=" + elapsedMs + "ms)");
+
+        // 11. Concurrent /simulate calls must NEVER produce duplicate seq numbers
+        int concurrentCalls = 8;
+        java.util.concurrent.ExecutorService pool = java.util.concurrent.Executors.newFixedThreadPool(concurrentCalls);
+        List<java.util.concurrent.Future<Integer>> futures = new ArrayList<>();
+        for (int i = 0; i < concurrentCalls; i++) {
+            futures.add(pool.submit(() -> {
+                ResponseEntity<JsonNode> r = rest.exchange(
+                        url("/api/matches/demo/simulate"), HttpMethod.POST,
+                        new HttpEntity<>(Map.of("runs", 1), adminHeaders), JsonNode.class);
+                assertEquals(HttpStatus.OK, r.getStatusCode());
+                return r.getBody().get("ball").get("seq").asInt();
+            }));
+        }
+        Set<Integer> uniqueSeqs = new HashSet<>();
+        for (var f : futures) {
+            int s = f.get(10, TimeUnit.SECONDS);
+            assertTrue(uniqueSeqs.add(s), "Duplicate seq produced under concurrency: " + s);
+        }
+        pool.shutdownNow();
+        assertEquals(concurrentCalls, uniqueSeqs.size());
     }
 
     private HttpHeaders bearer(String token) {

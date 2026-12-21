@@ -42,16 +42,24 @@ public class ScorecardService {
         int currentOverInProgress = (activeLegalBalls / 6) + 1;
         boolean matchComplete = "COMPLETED".equalsIgnoreCase(match.getStatus());
 
-        // Next over open for prediction: strictly after the over currently being bowled
         int openPredictionOver = activeLegalBalls == 0 ? 1 : (activeLegalBalls / 6) + 2;
         if (openPredictionOver > match.getOversPerInnings()) {
-            openPredictionOver = -1; // no more overs left in current innings
+            openPredictionOver = -1;
         }
 
         List<Map<String, Object>> recent = new ArrayList<>();
         int start = Math.max(0, cycleBalls.size() - 12);
         for (int i = start; i < cycleBalls.size(); i++) {
             recent.add(ballToDto(cycleBalls.get(i)));
+        }
+
+        List<BallEvent> activeBalls = match.getCurrentInnings() == 1 ? inn1 : inn2;
+        int displayOver = activeBalls.isEmpty() ? 1 : activeBalls.get(activeBalls.size() - 1).getOverNum();
+        List<Map<String, Object>> currentOverBalls = new ArrayList<>();
+        for (BallEvent b : activeBalls) {
+            if (b.getOverNum() == displayOver) {
+                currentOverBalls.add(ballToDto(b));
+            }
         }
 
         String statusText = buildStatusText(match, inn1Stats, inn2Stats, target);
@@ -84,6 +92,7 @@ public class ScorecardService {
         res.put("innings1Summary", match.getInnings1Summary());
         res.put("innings2Summary", match.getInnings2Summary());
         res.put("recentBalls", recent);
+        res.put("currentOverBalls", currentOverBalls);
         res.put("updatedAt", match.getUpdatedAt() != null ? match.getUpdatedAt().toString() : null);
         return res;
     }
@@ -116,7 +125,6 @@ public class ScorecardService {
             if (b.isWicket()) bat[4] = 1;
 
             int[] bowl = bowlers.computeIfAbsent(b.getBowler(), k -> new int[3]);
-            // Byes and leg-byes are not charged to the bowler
             if (!"B".equals(b.getExtraType()) && !"LB".equals(b.getExtraType())) {
                 bowl[0] += b.getTotalRuns();
             }
@@ -165,6 +173,12 @@ public class ScorecardService {
             bowlerList.add(m);
         }
 
+        // Compute current striker & non-striker from real ball history with strike rotation
+        String[] lineups = battingShort.equalsIgnoreCase("AUS") ? TEAM_B_BATTERS : TEAM_A_BATTERS;
+        String[] crease = computeCurrentCrease(balls, lineups);
+        String striker = crease[0];
+        String nonStriker = crease[1];
+
         Map<String, Object> stats = new LinkedHashMap<>();
         stats.put("team", battingTeam);
         stats.put("teamShort", battingShort);
@@ -177,9 +191,60 @@ public class ScorecardService {
         stats.put("extras", extras);
         stats.put("fours", fours);
         stats.put("sixes", sixes);
+        stats.put("striker", striker);
+        stats.put("nonStriker", nonStriker);
         stats.put("batters", batterList);
         stats.put("bowlers", bowlerList);
         return stats;
+    }
+
+    public static final String[] TEAM_A_BATTERS = {
+        "Rohit Sharma", "Yashasvi Jaiswal", "Virat Kohli", "Suryakumar Yadav",
+        "Hardik Pandya", "Rishabh Pant", "Ravindra Jadeja", "Axar Patel",
+        "Jasprit Bumrah", "Mohammed Siraj", "Arshdeep Singh"
+    };
+    public static final String[] TEAM_B_BATTERS = {
+        "Travis Head", "David Warner", "Mitchell Marsh", "Glenn Maxwell",
+        "Marcus Stoinis", "Tim David", "Matthew Wade", "Pat Cummins",
+        "Mitchell Starc", "Adam Zampa", "Josh Hazlewood"
+    };
+
+    /**
+     * Replays batting order and strike rotation for an innings:
+     *  - Odd batter runs rotate strike
+     *  - End of over (6th legal ball) rotates strike
+     *  - Wicket brings in the next batter at the striker's end
+     */
+    public static String[] computeCurrentCrease(List<BallEvent> innBalls, String[] lineup) {
+        String striker = lineup[0];
+        String nonStriker = lineup[1];
+        int nextIdx = 2;
+
+        for (BallEvent b : innBalls) {
+            // If ball recorded a different batter name, keep striker aligned
+            if (b.getBatter() != null && !b.getBatter().isBlank()) {
+                if (!b.getBatter().equals(striker) && b.getBatter().equals(nonStriker)) {
+                    String tmp = striker;
+                    striker = nonStriker;
+                    nonStriker = tmp;
+                } else if (!b.getBatter().equals(striker)) {
+                    striker = b.getBatter();
+                }
+            }
+            if (b.isWicket()) {
+                striker = nextIdx < lineup.length ? lineup[nextIdx++] : striker;
+            } else if (b.getRunsBatter() % 2 == 1) {
+                String tmp = striker;
+                striker = nonStriker;
+                nonStriker = tmp;
+            }
+            if (b.isLegal() && b.getBallInOver() == 6) {
+                String tmp = striker;
+                striker = nonStriker;
+                nonStriker = tmp;
+            }
+        }
+        return new String[]{striker, nonStriker};
     }
 
     public static String formatOvers(int legalBalls) {
@@ -229,12 +294,15 @@ public class ScorecardService {
         int need = target - inn2Runs;
         int ballsLeft = Math.max(0, (match.getOversPerInnings() * 6) - inn2Balls);
         if (need <= 0) {
-            return match.getTeamBShort() + " won by " + (10 - inn2Wkts) + " wickets!";
+            int wktsLeft = 10 - inn2Wkts;
+            return match.getTeamBShort() + " won by " + wktsLeft + (wktsLeft == 1 ? " wicket!" : " wickets!");
         }
         if (ballsLeft == 0 || inn2Wkts >= 10) {
             if (need == 1) return "Match tied!";
-            return match.getTeamAShort() + " won by " + (need - 1) + " runs!";
+            int margin = need - 1;
+            return match.getTeamAShort() + " won by " + margin + (margin == 1 ? " run!" : " runs!");
         }
-        return match.getTeamBShort() + " need " + need + " runs in " + ballsLeft + " balls";
+        return match.getTeamBShort() + " need " + need + (need == 1 ? " run" : " runs")
+                + " in " + ballsLeft + (ballsLeft == 1 ? " ball" : " balls");
     }
 }

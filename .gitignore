@@ -1,6 +1,7 @@
 target/
 data/
 .env
+*.zip
 *.log
 .idea/
 *.iml

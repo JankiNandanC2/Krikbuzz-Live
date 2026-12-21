@@ -2,7 +2,6 @@
   'use strict';
 
   const state = {
-    matches: [],
     matchId: 'demo',
     scorecard: null,
     balls: [],
@@ -16,6 +15,8 @@
     authMode: 'login',
     notifEnabled: localStorage.getItem('kb_notif') === '1',
     pingTimer: null,
+    commentaryFilter: 'all',
+    prevRuns: null,
   };
 
   const $ = (id) => document.getElementById(id);
@@ -34,14 +35,6 @@
       .replace(/"/g, '&quot;');
   }
 
-  function crestClass(shortName) {
-    const s = (shortName || '').toLowerCase();
-    if (s.includes('aus')) return 'crest-aus';
-    if (s.includes('mum')) return 'crest-mum';
-    if (s.includes('blr')) return 'crest-blr';
-    return 'crest-ind';
-  }
-
   function badgeClass(ball) {
     if (ball.wicket) return 'b-W';
     if (ball.extraType === 'WD' || ball.extraType === 'NB') return 'b-extra';
@@ -52,8 +45,21 @@
   }
 
   function setConnStatus(mode, text) {
-    $('connPill').className = 'conn-pill ' + mode;
+    $('connPill').className = 'cb-conn ' + mode;
     $('connText').textContent = text;
+  }
+
+  function setNotifIcon(enabled) {
+    const slash = $('notifSlash');
+    if (slash) slash.style.display = enabled ? 'none' : '';
+  }
+
+  function setThemeIcon(theme) {
+    const icon = $('themeIcon');
+    if (!icon) return;
+    icon.innerHTML = theme === 'dark'
+      ? '<circle cx="12" cy="12" r="5"/><line x1="12" y1="1" x2="12" y2="3"/><line x1="12" y1="21" x2="12" y2="23"/><line x1="4.22" y1="4.22" x2="5.64" y2="5.64"/><line x1="18.36" y1="18.36" x2="19.78" y2="19.78"/><line x1="1" y1="12" x2="3" y2="12"/><line x1="21" y1="12" x2="23" y2="12"/><line x1="4.22" y1="19.78" x2="5.64" y2="18.36"/><line x1="18.36" y1="5.64" x2="19.78" y2="4.22"/>'
+      : '<path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"/>';
   }
 
   function showFeedback(id, msg, ok = true) {
@@ -68,14 +74,14 @@
     el.textContent = text;
     el.className = 'event-flash ' + kind;
     clearTimeout(state.flashTimer);
-    state.flashTimer = setTimeout(() => el.classList.add('hidden'), 2600);
+    state.flashTimer = setTimeout(() => el.classList.add('hidden'), 2400);
   }
 
   function updateAuthUI() {
     const btn = $('authBtn');
     const adminBar = $('adminControls');
     if (state.user) {
-      btn.textContent = state.user.name.split(' ')[0] + (state.user.role === 'admin' ? ' ★' : '');
+      btn.textContent = state.user.name.split(' ')[0];
       btn.title = 'Click to log out';
       adminBar.classList.toggle('hidden', state.user.role !== 'admin');
     } else {
@@ -95,49 +101,6 @@
     } catch (_) { return null; }
   }
 
-  function renderMatchTabs() {
-    const wrap = $('matchTabs');
-    wrap.innerHTML = '';
-    for (const m of state.matches) {
-      const b = document.createElement('button');
-      b.type = 'button';
-      b.className = 'match-card-tab' + (m.matchId === state.matchId ? ' active' : '');
-      b.innerHTML = `
-        <div class="mct-top">
-          <span class="mct-live">● ${escapeHtml(m.status || 'LIVE')}</span>
-          <span>${m.oversPerInnings} ov T20</span>
-        </div>
-        <div class="mct-teams">${escapeHtml(m.teamAShort)} vs ${escapeHtml(m.teamBShort)}</div>
-        <div class="mct-score">${m.runs}/${m.wickets} (${escapeHtml(m.overs)} ov) · CRR ${Number(m.runRate || 0).toFixed(2)}</div>
-      `;
-      b.addEventListener('click', () => switchMatch(m.matchId));
-      wrap.appendChild(b);
-    }
-  }
-
-  function computeWinProb(sc) {
-    // Real heuristic derived strictly from live match state (no fake random numbers)
-    if (sc.currentInnings === 1) {
-      const crr = Number(sc.runRate || 0);
-      const wkts = Number(sc.wickets || 0);
-      let a = 50 + (crr - 8.5) * 4 - (wkts * 4);
-      return Math.max(15, Math.min(85, Math.round(a)));
-    }
-    const target = Number(sc.target || 1);
-    const runs = Number(sc.runs || 0);
-    const wkts = Number(sc.wickets || 0);
-    const totalBalls = Number(sc.oversPerInnings || 5) * 6;
-    const ballsLeft = Math.max(0, totalBalls - Number(sc.legalBalls || 0));
-    const need = target - runs;
-    if (need <= 0) return 0; // Team B won
-    if (ballsLeft === 0 || wkts >= 10) return 100; // Team A won
-    const rrr = (need * 6) / ballsLeft;
-    const crr = Number(sc.runRate || 0);
-    let teamBProb = 50 + (crr - rrr) * 6 - (wkts * 5);
-    teamBProb = Math.max(8, Math.min(92, Math.round(teamBProb)));
-    return 100 - teamBProb;
-  }
-
   function renderManhattan() {
     const chart = $('manhattanChart');
     if (!state.scorecard) return;
@@ -147,7 +110,7 @@
     $('manhattanSub').textContent = `Innings ${curInn}`;
 
     if (!innBalls.length) {
-      chart.innerHTML = '<div class="empty-state compact">Chart builds automatically as overs progress.</div>';
+      chart.innerHTML = '<div class="empty-state compact">Chart updates live as each over progresses.</div>';
       return;
     }
 
@@ -168,13 +131,17 @@
       return `
         <div class="m-col" title="Over ${ov}: ${d.runs} runs, ${d.wickets} wicket(s)">
           <span class="m-val">${d.runs}${d.wickets ? ' • ' + d.wickets + 'W' : ''}</span>
-          <div class="m-bar-wrap">
-            <div class="m-bar ${d.wickets ? 'has-wkt' : ''}" style="height:${pct}%"></div>
-          </div>
+          <div class="m-bar-wrap"><div class="m-bar ${d.wickets ? 'has-wkt' : ''}" style="height:${pct}%"></div></div>
           <span class="m-label">Ov ${ov}</span>
         </div>
       `;
     }).join('');
+  }
+
+  function findBatterStats(batters, name) {
+    const found = (batters || []).find((b) => b.name === name);
+    if (found) return found;
+    return { name, runs: 0, balls: 0, fours: 0, sixes: 0, strikeRate: 0 };
   }
 
   function renderScorecard(sc) {
@@ -185,27 +152,15 @@
     $('matchStatusBadge').textContent = sc.status || 'LIVE';
     $('matchTitle').textContent = sc.title || sc.matchId;
     $('matchVenue').textContent = sc.venue || '';
-    $('seqBadge').textContent = 'Ball #' + (sc.lastSeq ?? state.lastSeq);
-    if (typeof sc.wsClients === 'number') {
-      $('clientsBadge').textContent = sc.wsClients;
-    }
-
-    // Update team strip entry so carousel stays live
-    const idx = state.matches.findIndex((m) => m.matchId === sc.matchId);
-    if (idx >= 0) {
-      state.matches[idx] = { ...state.matches[idx], ...sc };
-      renderMatchTabs();
-    }
+    if (typeof sc.wsClients === 'number') $('clientsBadge').textContent = sc.wsClients;
 
     const inn1 = sc.innings1;
     const inn2 = sc.innings2;
     const isInn2 = sc.currentInnings === 2;
 
     $('crestA').textContent = sc.teamAShort;
-    $('crestA').className = 'team-crest ' + crestClass(sc.teamAShort);
     $('teamAName').textContent = sc.teamA;
     $('crestB').textContent = sc.teamBShort;
-    $('crestB').className = 'team-crest ' + crestClass(sc.teamBShort);
     $('teamBName').textContent = sc.teamB;
 
     if (!isInn2) {
@@ -230,36 +185,44 @@
 
     $('statusText').textContent = sc.statusText || '';
     $('scoreCrr').textContent = Number(sc.runRate || 0).toFixed(2);
+    const totalBnd = (inn1?.fours || 0) + (inn1?.sixes || 0) + (inn2?.fours || 0) + (inn2?.sixes || 0);
+    $('scoreBoundaries').textContent = totalBnd;
+
+    if (state.prevRuns !== null && sc.runs !== state.prevRuns) {
+      const wrap = $('teamAScoreWrap');
+      wrap.classList.remove('score-bump');
+      void wrap.offsetWidth;
+      wrap.classList.add('score-bump');
+    }
+    state.prevRuns = sc.runs;
+
     $('targetBox').style.display = sc.target != null ? '' : 'none';
     if (sc.target != null) $('scoreTarget').textContent = sc.target;
     $('rrrBox').style.display = sc.requiredRunRate != null ? '' : 'none';
     if (sc.requiredRunRate != null) $('scoreRrr').textContent = Number(sc.requiredRunRate).toFixed(2);
 
-    // Win probability bar
-    const probA = computeWinProb(sc);
-    const probB = 100 - probA;
-    $('wpLeftLabel').textContent = `${sc.teamAShort} ${probA}%`;
-    $('wpRightLabel').textContent = `${sc.teamBShort} ${probB}%`;
-    $('wpBarA').style.width = probA + '%';
-    $('wpBarB').style.width = probB + '%';
-
-    // Recent balls strip
-    const pills = $('recentPills');
+    // Current over balls ribbon
+    const curOverBalls = sc.currentOverBalls || [];
+    const pills = $('currentOverPills');
     pills.innerHTML = '';
-    for (const b of (sc.recentBalls || []).slice(-10)) {
-      const sp = document.createElement('span');
-      sp.className = 'ball-badge ' + badgeClass(b);
-      sp.textContent = b.badge ?? b.runs;
-      sp.title = `${b.overLabel}: ${b.batter} — ${b.commentary || ''}`;
-      pills.appendChild(sp);
+    const displayOver = curOverBalls.length ? curOverBalls[0].over : (sc.currentOver || 1);
+    $('thisOverLabel').textContent = `Over ${displayOver}:`;
+    if (!curOverBalls.length) {
+      pills.innerHTML = '<span class="muted">Starting...</span>';
+    } else {
+      for (const b of curOverBalls) {
+        const sp = document.createElement('span');
+        sp.className = 'ball-badge ' + badgeClass(b);
+        sp.textContent = b.badge ?? b.runs;
+        sp.title = `${b.overLabel}: ${b.batter} — ${b.commentary || ''}`;
+        pills.appendChild(sp);
+      }
     }
 
-    // Prediction target over
     $('predTargetOver').textContent = sc.openPredictionOver > 0
       ? `Inn ${sc.currentInnings} · Over ${sc.openPredictionOver} open`
       : 'Waiting for next innings';
 
-    // AI Innings summary (G2)
     const sum = sc.innings2Summary || sc.innings1Summary;
     if (sum) {
       $('summaryText').textContent = sum;
@@ -268,29 +231,42 @@
       $('summaryCard').classList.add('hidden');
     }
 
-    // Spotlight: real current batter & bowler
+    // Two batters on crease with real strike rotation!
     const activeInn = isInn2 ? inn2 : inn1;
     const batters = activeInn?.batters || [];
     const bowlers = activeInn?.bowlers || [];
     $('scExtras').textContent = `Extras: ${activeInn?.extras ?? 0}`;
 
-    const notOut = batters.filter((b) => !b.out);
-    const curBat = notOut[notOut.length - 1] || batters[batters.length - 1];
-    $('onCreaseBody').innerHTML = curBat
-      ? `<div>${escapeHtml(curBat.name)}*</div><div class="mini-sub">${curBat.runs} (${curBat.balls}) · ${curBat.fours}×4, ${curBat.sixes}×6 · SR ${curBat.strikeRate}</div>`
-      : '<span class="muted">Awaiting delivery...</span>';
+    if (activeInn?.striker && activeInn?.nonStriker) {
+      const s = findBatterStats(batters, activeInn.striker);
+      const ns = findBatterStats(batters, activeInn.nonStriker);
+      $('onCreaseBody').innerHTML = `
+        <div class="crease-row">
+          <span>${escapeHtml(s.name)}*</span>
+          <span class="crease-stats">${s.runs} (${s.balls}) · SR ${s.strikeRate}</span>
+        </div>
+        <div class="crease-row">
+          <span>${escapeHtml(ns.name)}</span>
+          <span class="crease-stats">${ns.runs} (${ns.balls}) · SR ${ns.strikeRate}</span>
+        </div>
+      `;
+    } else {
+      $('onCreaseBody').innerHTML = '<span class="muted">Awaiting delivery...</span>';
+    }
 
     const curBowl = bowlers[bowlers.length - 1];
     $('currentBowlerBody').innerHTML = curBowl
       ? `<div>${escapeHtml(curBowl.name)}</div><div class="mini-sub">${curBowl.wickets}/${curBowl.runs} (${curBowl.overs} ov) · Econ ${curBowl.economy}</div>`
       : '<span class="muted">Awaiting delivery...</span>';
 
-    // Scorecard tables
     $('battersBody').innerHTML = batters.length
-      ? batters.map((bt) => `<tr>
-          <td>${escapeHtml(bt.name)}${bt.out ? ' <span class="muted">(out)</span>' : '*'}</td>
-          <td><strong>${bt.runs}</strong></td><td>${bt.balls}</td><td>${bt.fours}</td><td>${bt.sixes}</td><td>${bt.strikeRate}</td>
-        </tr>`).join('')
+      ? batters.map((bt) => {
+          const isStriker = !bt.out && activeInn?.striker === bt.name;
+          return `<tr>
+            <td>${escapeHtml(bt.name)}${bt.out ? ' <span class="muted">(out)</span>' : (isStriker ? '*' : '')}</td>
+            <td><strong>${bt.runs}</strong></td><td>${bt.balls}</td><td>${bt.fours}</td><td>${bt.sixes}</td><td>${bt.strikeRate}</td>
+          </tr>`;
+        }).join('')
       : '<tr><td colspan="6" class="muted">No batting data yet</td></tr>';
 
     $('bowlersBody').innerHTML = bowlers.length
@@ -305,13 +281,19 @@
 
   function renderBallFeed() {
     const feed = $('ballFeed');
-    $('ballCount').textContent = state.balls.length + ' deliveries';
-    if (!state.balls.length) {
-      feed.innerHTML = '<div class="empty-state">Waiting for live deliveries...</div>';
+    $('ballCount').textContent = state.balls.length + (state.balls.length === 1 ? ' delivery' : ' deliveries');
+
+    let filtered = state.balls.slice();
+    if (state.commentaryFilter === 'wickets') filtered = filtered.filter((b) => b.wicket);
+    else if (state.commentaryFilter === 'boundaries') filtered = filtered.filter((b) => b.runsBatter === 4 || b.runsBatter === 6);
+    else if (state.commentaryFilter === 'extras') filtered = filtered.filter((b) => b.extraType && b.extraType !== 'NONE');
+
+    if (!filtered.length) {
+      feed.innerHTML = '<div class="empty-state">No deliveries match this filter yet.</div>';
       return;
     }
 
-    const latestFirst = state.balls.slice().reverse().slice(0, 60);
+    const latestFirst = filtered.reverse().slice(0, 60);
     const overTotals = new Map();
     for (const b of state.balls) {
       const k = `${b.cycle}-${b.innings}-${b.over}`;
@@ -329,7 +311,7 @@
         html.push(`
           <div class="over-sep">
             <span>END OF OVER ${b.over} · Inn ${b.innings}</span>
-            <span>${t.runs} runs · ${t.wkts} wkt · ${escapeHtml(t.bowler)}</span>
+            <span>${t.runs} ${t.runs === 1 ? 'run' : 'runs'} · ${t.wkts} ${t.wkts === 1 ? 'wkt' : 'wkts'} · ${escapeHtml(t.bowler)}</span>
           </div>
         `);
       }
@@ -352,7 +334,6 @@
     state.balls.push(ball);
     state.balls.sort((a, b) => a.seq - b.seq);
     if (ball.seq > state.lastSeq) state.lastSeq = ball.seq;
-    $('seqBadge').textContent = 'Ball #' + state.lastSeq;
     renderBallFeed();
     renderManhattan();
 
@@ -363,7 +344,7 @@
           new Notification('WICKET! · Krikbuzz Live', { body: ball.commentary || `${ball.batter} is out!` });
         }
       } else if (ball.runsBatter === 6) {
-        flashEvent('six', `SIX! ${ball.batter} launches it into the stands!`);
+        flashEvent('six', `SIX! ${ball.batter} sends it into the stands!`);
       } else if (ball.runsBatter === 4) {
         flashEvent('four', `FOUR! Crisp boundary from ${ball.batter}!`);
       }
@@ -377,7 +358,7 @@
     const div = document.createElement('div');
     div.className = 'chat-msg';
     div.dataset.chatId = msg.id;
-    div.innerHTML = `<span class="chat-author ${msg.userRole === 'admin' ? 'admin' : ''}">${escapeHtml(msg.userName)}${msg.userRole === 'admin' ? ' ★' : ''}</span><span>${escapeHtml(msg.text)}</span>`;
+    div.innerHTML = `<span class="chat-author ${msg.userRole === 'admin' ? 'admin' : ''}">${escapeHtml(msg.userName)}${msg.userRole === 'admin' ? ' (Admin)' : ''}</span><span>${escapeHtml(msg.text)}</span>`;
     wrap.appendChild(div);
     wrap.scrollTop = wrap.scrollHeight;
   }
@@ -396,7 +377,7 @@
 
   async function loadMyPredictions() {
     if (!state.token) {
-      $('myPredList').innerHTML = '<div class="empty-state compact">Sign in to lock in over predictions.</div>';
+      $('myPredList').innerHTML = '<div class="empty-state compact">Sign in to lock in predictions.</div>';
       return;
     }
     try {
@@ -410,7 +391,7 @@
             <span>Inn ${p.innings}, Ov ${p.over} → <strong>${escapeHtml(p.bucket)}</strong></span>
             <span>${p.scored ? `${p.actualRuns} (${p.actualBucket}) · <strong>+${p.pointsAwarded}</strong>` : '<span class="muted">Pending</span>'}</span>
           </div>`).join('')
-        : '<div class="empty-state compact">No predictions yet for this match.</div>';
+        : '<div class="empty-state compact">No predictions yet.</div>';
     } catch (_) {}
   }
 
@@ -423,13 +404,8 @@
       }
       if (mRes.ok) {
         const data = await mRes.json();
-        state.matches = data.matches || [];
-        renderMatchTabs();
-        const cur = state.matches.find((m) => m.matchId === state.matchId) || state.matches[0];
-        if (cur) {
-          state.matchId = cur.matchId;
-          renderScorecard(cur);
-        }
+        const cur = (data.matches || []).find((m) => m.matchId === state.matchId) || (data.matches || [])[0];
+        if (cur) renderScorecard(cur);
       }
       $('offlineBanner').classList.add('hidden');
     } catch (_) {
@@ -458,7 +434,7 @@
       const data = await res.json();
       $('chatMessages').innerHTML = '';
       if (!(data.messages || []).length) {
-        $('chatMessages').innerHTML = '<div class="empty-state">No messages yet. Start the conversation!</div>';
+        $('chatMessages').innerHTML = '<div class="empty-state">No messages yet. Join the conversation!</div>';
         return;
       }
       for (const msg of data.messages) appendChatMsg(msg);
@@ -480,7 +456,7 @@
 
     const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
     const url = `${proto}//${location.host}/ws?matchId=${encodeURIComponent(state.matchId)}&since=${state.lastSeq}`;
-    setConnStatus('connecting', 'Connecting');
+    setConnStatus('connecting', 'Syncing');
 
     const ws = new WebSocket(url);
     state.ws = ws;
@@ -521,17 +497,32 @@
     ws.onerror = () => ws.close();
   }
 
-  async function switchMatch(id) {
-    if (id === state.matchId) return;
-    state.matchId = id;
-    state.balls = [];
-    state.lastSeq = 0;
-    renderMatchTabs();
-    renderBallFeed();
-    await loadInitialData();
-  }
+  document.querySelectorAll('.filter-chip').forEach((chip) => {
+    chip.addEventListener('click', () => {
+      state.commentaryFilter = chip.dataset.filter;
+      document.querySelectorAll('.filter-chip').forEach((c) => c.classList.toggle('active', c === chip));
+      renderBallFeed();
+    });
+  });
 
-  // Desktop right-rail tabs
+  document.querySelectorAll('[data-jump-rail]').forEach((link) => {
+    link.addEventListener('click', () => {
+      const target = link.dataset.jumpRail;
+      document.querySelectorAll('.rail-tab').forEach((b) => b.classList.toggle('active', b.dataset.rail === target));
+      document.querySelectorAll('.rail-panel').forEach((p) => p.classList.toggle('active', p.id === 'panel-' + target));
+    });
+  });
+
+  const savedTheme = localStorage.getItem('kb_theme') || 'light';
+  document.documentElement.setAttribute('data-theme', savedTheme);
+  setThemeIcon(savedTheme);
+  $('themeBtn').addEventListener('click', () => {
+    const next = document.documentElement.getAttribute('data-theme') === 'dark' ? 'light' : 'dark';
+    document.documentElement.setAttribute('data-theme', next);
+    localStorage.setItem('kb_theme', next);
+    setThemeIcon(next);
+  });
+
   document.querySelectorAll('.rail-tab').forEach((btn) => {
     btn.addEventListener('click', () => {
       const target = btn.dataset.rail;
@@ -540,7 +531,6 @@
     });
   });
 
-  // Mobile tabs
   document.querySelectorAll('.tab-nav .tab-btn').forEach((btn) => {
     btn.addEventListener('click', () => {
       const target = btn.dataset.tab;
@@ -552,7 +542,6 @@
     });
   });
 
-  // Predictions
   document.querySelectorAll('.bucket-btn').forEach((btn) => {
     btn.addEventListener('click', async () => {
       if (!state.token) { openAuthModal('login'); return; }
@@ -577,7 +566,6 @@
     });
   });
 
-  // Chat submit
   $('chatForm').addEventListener('submit', async (e) => {
     e.preventDefault();
     if (!state.token) { openAuthModal('login'); return; }
@@ -592,7 +580,6 @@
     else $('chatInput').value = '';
   });
 
-  // Ask the Match
   async function submitAsk(question) {
     const q = question.trim();
     if (!q) return;
@@ -629,7 +616,6 @@
     btn.addEventListener('click', () => submitAsk(btn.dataset.ask));
   });
 
-  // Voice Ask (Bonus)
   const SpeechRec = window.SpeechRecognition || window.webkitSpeechRecognition;
   if (SpeechRec) {
     const rec = new SpeechRec();
@@ -640,21 +626,19 @@
     rec.onerror = () => $('voiceBtn').classList.remove('listening');
   }
 
-  // Wicket Push Notifications (Bonus)
+  setNotifIcon(state.notifEnabled);
   $('notifBtn').addEventListener('click', async () => {
     if (!('Notification' in window)) return;
     if (state.notifEnabled) {
-      state.notifEnabled = false; localStorage.setItem('kb_notif', '0'); $('notifIcon').textContent = '🔕'; return;
+      state.notifEnabled = false; localStorage.setItem('kb_notif', '0'); setNotifIcon(false); return;
     }
     const perm = await Notification.requestPermission();
     if (perm === 'granted') {
-      state.notifEnabled = true; localStorage.setItem('kb_notif', '1'); $('notifIcon').textContent = '🔔';
+      state.notifEnabled = true; localStorage.setItem('kb_notif', '1'); setNotifIcon(true);
       new Notification('Krikbuzz Live Alerts Enabled', { body: 'You will be alerted on every live wicket.' });
     }
   });
-  $('notifIcon').textContent = state.notifEnabled ? '🔔' : '🔕';
 
-  // Admin sim buttons
   document.querySelectorAll('[data-sim]').forEach((btn) => {
     btn.addEventListener('click', async () => {
       const payload = JSON.parse(btn.dataset.sim);
@@ -667,7 +651,6 @@
 
   $('refreshLbBtn').addEventListener('click', loadLeaderboard);
 
-  // Auth modal
   function openAuthModal(mode = 'login') {
     state.authMode = mode;
     $('authModalTitle').textContent = mode === 'login' ? 'Sign in to Krikbuzz Live' : 'Create your fan account';

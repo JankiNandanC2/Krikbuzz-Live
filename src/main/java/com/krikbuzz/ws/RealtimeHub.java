@@ -19,48 +19,53 @@ import org.springframework.web.util.UriComponentsBuilder;
 
 import java.net.URI;
 import java.util.*;
-import java.util.concurrent.ConcurrentHashMap;
-import java.util.concurrent.CopyOnWriteArraySet;
+import java.util.concurrent.*;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 /**
  * High-concurrency WebSocket hub for /ws?matchId=<id>&since=<seq>.
  *
- * Replay-before-live guarantee:
- *  1. When a client connects with since=<seq>, it is registered with replaying=true and a buffer queue.
- *  2. All persisted balls with seq > since are streamed in strictly ascending seq order.
- *  3. Any live ball emitted during replay is buffered, deduplicated against lastSentSeq, then flushed in order.
- *  4. Finally replaying=false and all subsequent live messages flow directly in < 10ms.
- *
- * Optional Redis Pub/Sub (G1):
- *  If REDIS_ENABLED=true, broadcastToMatch() publishes to Redis channel "krikbuzz:match:<id>"
- *  and every instance delivers to its local WebSocket sessions.
+ * Guarantees:
+ *  1. Replay-before-live ordering & seq deduplication.
+ *  2. Slow-client isolation: each session has a bounded outbound queue drained on a shared
+ *     async executor, so one stalled client NEVER delays fan-out to other clients.
+ *  3. Optional Redis Pub/Sub scaling (G1) when REDIS_ENABLED=true.
  */
 @Component
 public class RealtimeHub extends TextWebSocketHandler {
 
     private static final Logger log = LoggerFactory.getLogger(RealtimeHub.class);
     public static final String REDIS_CHANNEL_PREFIX = "krikbuzz:match:";
+    private static final int MAX_OUTBOUND_QUEUE = 128;
 
     private final BallEventRepository ballEventRepository;
     private final MatchRepository matchRepository;
     private final ScorecardService scorecardService;
     private final ObjectMapper mapper;
-    private final StringRedisTemplate redisTemplate; // nullable when Redis disabled
+    private final StringRedisTemplate redisTemplate;
+    private final boolean redisEnabled;
 
     private final Map<String, Set<ClientState>> rooms = new ConcurrentHashMap<>();
     private final Map<String, ClientState> sessions = new ConcurrentHashMap<>();
+    private final ExecutorService sendExecutor = Executors.newCachedThreadPool(r -> {
+        Thread t = new Thread(r, "ws-send");
+        t.setDaemon(true);
+        return t;
+    });
 
     public RealtimeHub(
             BallEventRepository ballEventRepository,
             MatchRepository matchRepository,
             ScorecardService scorecardService,
             ObjectMapper mapper,
-            @Autowired(required = false) StringRedisTemplate redisTemplate) {
+            @Autowired(required = false) StringRedisTemplate redisTemplate,
+            @org.springframework.beans.factory.annotation.Value("${krikbuzz.redis.enabled:false}") boolean redisEnabled) {
         this.ballEventRepository = ballEventRepository;
         this.matchRepository = matchRepository;
         this.scorecardService = scorecardService;
         this.mapper = mapper;
         this.redisTemplate = redisTemplate;
+        this.redisEnabled = redisEnabled;
     }
 
     @Override
@@ -75,11 +80,8 @@ public class RealtimeHub extends TextWebSocketHandler {
             if (m != null && !m.isBlank()) matchId = m.trim();
             String s = params.getFirst("since");
             if (s != null && !s.isBlank()) {
-                try {
-                    since = Math.max(0, Integer.parseInt(s.trim()));
-                } catch (NumberFormatException ignored) {
-                    since = 0;
-                }
+                try { since = Math.max(0, Integer.parseInt(s.trim())); }
+                catch (NumberFormatException ignored) { since = 0; }
             }
         }
 
@@ -87,21 +89,19 @@ public class RealtimeHub extends TextWebSocketHandler {
         sessions.put(session.getId(), state);
         rooms.computeIfAbsent(matchId, k -> new CopyOnWriteArraySet<>()).add(state);
 
-        // Replay missed balls in ascending seq order BEFORE releasing live buffer
         try {
             List<BallEvent> missed = ballEventRepository
                     .findByMatchIdAndSeqGreaterThanOrderBySeqAsc(matchId, since);
             for (BallEvent b : missed) {
-                sendBallIfNew(state, scorecardService.ballToDto(b), b.getSeq());
+                enqueueBallIfNew(state, scorecardService.ballToDto(b), b.getSeq());
             }
 
-            // Also send current scorecard snapshot so newly connected UI renders instantly
             Optional<CricketMatch> matchOpt = matchRepository.findById(matchId);
             if (matchOpt.isPresent()) {
                 Map<String, Object> snap = new LinkedHashMap<>();
                 snap.put("type", "scorecard");
                 snap.put("data", scorecardService.computeScorecard(matchOpt.get()));
-                sendRaw(state, mapper.writeValueAsString(snap));
+                enqueue(state, mapper.writeValueAsString(snap));
             }
         } catch (Exception e) {
             log.warn("Replay error for session {} match {}: {}", session.getId(), matchId, e.getMessage());
@@ -112,13 +112,9 @@ public class RealtimeHub extends TextWebSocketHandler {
 
     @Override
     protected void handleTextMessage(WebSocketSession session, TextMessage message) {
-        // Respond to lightweight client heartbeats ("ping" -> {"type":"pong"})
-        String payload = message.getPayload();
-        if ("ping".equalsIgnoreCase(payload.trim())) {
+        if ("ping".equalsIgnoreCase(message.getPayload().trim())) {
             ClientState state = sessions.get(session.getId());
-            if (state != null) {
-                sendRaw(state, "{\"type\":\"pong\"}");
-            }
+            if (state != null) enqueue(state, "{\"type\":\"pong\"}");
         }
     }
 
@@ -127,9 +123,8 @@ public class RealtimeHub extends TextWebSocketHandler {
         ClientState state = sessions.remove(session.getId());
         if (state != null) {
             Set<ClientState> set = rooms.get(state.matchId);
-            if (set != null) {
-                set.remove(state);
-            }
+            if (set != null) set.remove(state);
+            state.outbound.clear();
         }
     }
 
@@ -154,12 +149,12 @@ public class RealtimeHub extends TextWebSocketHandler {
             if ("ball".equals(payload.get("type")) && payload.get("seq") instanceof Number n) {
                 seq = n.intValue();
             }
-            if (redisTemplate != null) {
+            if (redisEnabled && redisTemplate != null) {
                 try {
                     redisTemplate.convertAndSend(REDIS_CHANNEL_PREFIX + matchId, json);
                     return;
                 } catch (Exception e) {
-                    log.debug("Redis publish failed, falling back to local fan-out: {}", e.getMessage());
+                    log.warn("Redis publish failed, falling back to local fan-out: {}", e.getMessage());
                 }
             }
             deliverLocal(matchId, json, seq);
@@ -168,79 +163,90 @@ public class RealtimeHub extends TextWebSocketHandler {
         }
     }
 
-    /**
-     * Called locally or by the Redis Pub/Sub subscriber on every instance.
-     */
     public void deliverLocal(String matchId, String json, Integer ballSeq) {
         Set<ClientState> set = rooms.get(matchId);
         if (set == null || set.isEmpty()) return;
 
         for (ClientState state : set) {
-            if (ballSeq != null) {
-                synchronized (state) {
-                    if (state.replaying) {
-                        state.pendingLive.add(new BufferedMessage(json, ballSeq));
-                    } else if (ballSeq > state.lastSentSeq) {
-                        state.lastSentSeq = ballSeq;
-                        sendRawLocked(state, json);
-                    }
+            synchronized (state) {
+                if (state.replaying) {
+                    state.pendingLive.add(new BufferedMessage(json, ballSeq));
+                    continue;
                 }
-            } else {
-                synchronized (state) {
-                    if (state.replaying) {
-                        state.pendingLive.add(new BufferedMessage(json, null));
-                    } else {
-                        sendRawLocked(state, json);
-                    }
+                if (ballSeq != null) {
+                    if (ballSeq <= state.lastSentSeq) continue;
+                    state.lastSentSeq = ballSeq;
                 }
             }
+            enqueue(state, json);
         }
     }
 
-    private void sendBallIfNew(ClientState state, Map<String, Object> dto, int seq) {
+    private void enqueueBallIfNew(ClientState state, Map<String, Object> dto, int seq) {
         try {
             String json = mapper.writeValueAsString(dto);
             synchronized (state) {
-                if (seq > state.lastSentSeq) {
-                    state.lastSentSeq = seq;
-                    sendRawLocked(state, json);
-                }
+                if (seq <= state.lastSentSeq) return;
+                state.lastSentSeq = seq;
             }
+            enqueue(state, json);
         } catch (Exception e) {
-            log.debug("Failed to send replay ball: {}", e.getMessage());
+            log.warn("Failed to enqueue replay ball: {}", e.getMessage());
         }
     }
 
     private void flushBufferAndGoLive(ClientState state) {
+        List<String> toSend = new ArrayList<>();
         synchronized (state) {
             state.pendingLive.sort(Comparator.comparingInt(m -> m.ballSeq == null ? Integer.MAX_VALUE : m.ballSeq));
             for (BufferedMessage msg : state.pendingLive) {
                 if (msg.ballSeq != null) {
-                    if (msg.ballSeq > state.lastSentSeq) {
-                        state.lastSentSeq = msg.ballSeq;
-                        sendRawLocked(state, msg.json);
-                    }
-                } else {
-                    sendRawLocked(state, msg.json);
+                    if (msg.ballSeq <= state.lastSentSeq) continue;
+                    state.lastSentSeq = msg.ballSeq;
                 }
+                toSend.add(msg.json);
             }
             state.pendingLive.clear();
             state.replaying = false;
         }
-    }
-
-    private void sendRaw(ClientState state, String json) {
-        synchronized (state) {
-            sendRawLocked(state, json);
+        for (String json : toSend) {
+            enqueue(state, json);
         }
     }
 
-    private void sendRawLocked(ClientState state, String json) {
+    /**
+     * Non-blocking bounded enqueue so a single slow consumer never blocks broadcast to others.
+     */
+    private void enqueue(ClientState state, String json) {
         if (!state.session.isOpen()) return;
+        if (!state.outbound.offer(json)) {
+            log.warn("Closing slow WS consumer session={} match={}", state.session.getId(), state.matchId);
+            try { state.session.close(CloseStatus.POLICY_VIOLATION.withReason("Slow consumer")); }
+            catch (Exception ignored) {}
+            return;
+        }
+        if (state.draining.compareAndSet(false, true)) {
+            sendExecutor.execute(() -> drain(state));
+        }
+    }
+
+    private void drain(ClientState state) {
         try {
-            state.session.sendMessage(new TextMessage(json));
-        } catch (Exception e) {
-            log.debug("WS send failed for session {}: {}", state.session.getId(), e.getMessage());
+            String msg;
+            while ((msg = state.outbound.poll()) != null) {
+                if (!state.session.isOpen()) break;
+                try {
+                    state.session.sendMessage(new TextMessage(msg));
+                } catch (Exception e) {
+                    log.debug("WS send failed for session {}: {}", state.session.getId(), e.getMessage());
+                    break;
+                }
+            }
+        } finally {
+            state.draining.set(false);
+            if (!state.outbound.isEmpty() && state.session.isOpen() && state.draining.compareAndSet(false, true)) {
+                sendExecutor.execute(() -> drain(state));
+            }
         }
     }
 
@@ -250,6 +256,8 @@ public class RealtimeHub extends TextWebSocketHandler {
         int lastSentSeq;
         boolean replaying = true;
         final List<BufferedMessage> pendingLive = new ArrayList<>();
+        final BlockingQueue<String> outbound = new ArrayBlockingQueue<>(MAX_OUTBOUND_QUEUE);
+        final AtomicBoolean draining = new AtomicBoolean(false);
 
         ClientState(WebSocketSession session, String matchId, int since) {
             this.session = session;

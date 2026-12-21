@@ -41,6 +41,9 @@ public class DataSeeder {
         authService.ensureSeedUser(adminEmail, adminPassword, adminName, "admin");
         authService.ensureSeedUser(fanEmail, fanPassword, fanName, "fan");
 
+        // Remove stale un-simulated match if left over from an older local DB
+        matchRepository.findById("ipl-classic").ifPresent(matchRepository::delete);
+
         CricketMatch demo = matchRepository.findById("demo").orElseGet(() ->
                 matchRepository.save(new CricketMatch(
                         "demo",
@@ -53,30 +56,13 @@ public class DataSeeder {
                 ))
         );
 
-        // Seed initial 3 balls on first boot so match centre isn't empty on frame 1
+        // Seed initial 3 balls on first boot so match centre is live immediately
         if (demo.getLastSeq() == 0) {
             for (int i = 0; i < 3; i++) {
                 simulatorService.simulateNextBall("demo", null);
             }
         }
 
-        if (matchRepository.findById("ipl-classic").isEmpty()) {
-            CricketMatch second = matchRepository.save(new CricketMatch(
-                    "ipl-classic",
-                    "Mumbai Stars vs Bengaluru Royals",
-                    "Mumbai Stars", "MUM",
-                    "Bengaluru Royals", "BLR",
-                    "M. Chinnaswamy Stadium, Bengaluru",
-                    5,
-                    true
-            ));
-            if (second.getLastSeq() == 0) {
-                simulatorService.simulateNextBall("ipl-classic", null);
-                simulatorService.simulateNextBall("ipl-classic", null);
-            }
-        }
-
-        log.info("Krikbuzz Live seeded. Demo match ready with {}+ balls. Admin: {}, Fan: {}",
-                demo.getLastSeq(), adminEmail, fanEmail);
+        log.info("Krikbuzz Live seeded. Match 'demo' active with {}+ deliveries.", demo.getLastSeq());
     }
 }
