@@ -37,6 +37,12 @@ class ContractIntegrationTests {
     @Autowired
     ObjectMapper mapper;
 
+    @Autowired
+    com.krikbuzz.repo.MatchRepository matchRepository;
+
+    @Autowired
+    com.krikbuzz.repo.BallEventRepository ballEventRepository;
+
     private String url(String path) {
         return "http://localhost:" + port + path;
     }
@@ -47,6 +53,8 @@ class ContractIntegrationTests {
         ResponseEntity<JsonNode> health = rest.getForEntity(url("/api/health"), JsonNode.class);
         assertEquals(HttpStatus.OK, health.getStatusCode());
         assertEquals("ok", health.getBody().get("status").asText());
+        assertNotNull(health.getBody().get("aiProvider"));
+        assertNotNull(health.getBody().get("aiModel"));
 
         // 2. Signup fan & login admin
         ResponseEntity<JsonNode> signup = rest.postForEntity(
@@ -222,6 +230,71 @@ class ContractIntegrationTests {
         }
         pool.shutdownNow();
         assertEquals(concurrentCalls, uniqueSeqs.size());
+
+        // 12. /ask rate limit (10 per minute per IP) — we already made 2 /ask calls above
+        HttpHeaders askIpHeaders = new HttpHeaders();
+        askIpHeaders.setContentType(MediaType.APPLICATION_JSON);
+        askIpHeaders.set("X-Forwarded-For", "203.0.113.42");
+        for (int i = 0; i < 10; i++) {
+            ResponseEntity<JsonNode> r = rest.exchange(
+                    url("/api/matches/demo/ask"), HttpMethod.POST,
+                    new HttpEntity<>(Map.of("question", "Who will win?"), askIpHeaders), JsonNode.class);
+            assertEquals(HttpStatus.OK, r.getStatusCode());
+        }
+        ResponseEntity<JsonNode> askLimited = rest.exchange(
+                url("/api/matches/demo/ask"), HttpMethod.POST,
+                new HttpEntity<>(Map.of("question", "What is the score?"), askIpHeaders), JsonNode.class);
+        assertEquals(HttpStatus.TOO_MANY_REQUESTS, askLimited.getStatusCode());
+
+        // 13. Large WS replay (1000+ balls): must NOT close client for being slow; receive ALL in order
+        String bigMatchId = "big-replay";
+        com.krikbuzz.model.CricketMatch bigMatch = matchRepository.save(
+                new com.krikbuzz.model.CricketMatch(bigMatchId, "Replay Test", "India", "IND", "Australia", "AUS", "Test", 200, false));
+        int totalBigBalls = 1050;
+        List<com.krikbuzz.model.BallEvent> batch = new ArrayList<>(totalBigBalls);
+        for (int seq = 1; seq <= totalBigBalls; seq++) {
+            com.krikbuzz.model.BallEvent b = new com.krikbuzz.model.BallEvent();
+            b.setMatchId(bigMatchId);
+            b.setSeq(seq);
+            b.setCycle(1);
+            b.setInnings(1);
+            b.setOverNum(((seq - 1) / 6) + 1);
+            b.setBallInOver(((seq - 1) % 6) + 1);
+            b.setLegal(true);
+            b.setRunsBatter(seq % 2);
+            b.setRunsExtras(0);
+            b.setTotalRuns(seq % 2);
+            b.setExtraType("NONE");
+            b.setWicket(false);
+            b.setBatter("Rohit Sharma");
+            b.setBowler("Mitchell Starc");
+            b.setCommentary("Ball " + seq);
+            batch.add(b);
+        }
+        ballEventRepository.saveAll(batch);
+        bigMatch.setLastSeq(totalBigBalls);
+        matchRepository.save(bigMatch);
+
+        List<Integer> bigSeqs = new CopyOnWriteArrayList<>();
+        java.util.concurrent.CountDownLatch bigLatch = new java.util.concurrent.CountDownLatch(totalBigBalls);
+        WebSocketSession bigWs = wsClient.execute(new TextWebSocketHandler() {
+            @Override
+            protected void handleTextMessage(WebSocketSession s, TextMessage message) throws Exception {
+                JsonNode node = mapper.readTree(message.getPayload());
+                if ("ball".equals(node.path("type").asText())) {
+                    bigSeqs.add(node.get("seq").asInt());
+                    bigLatch.countDown();
+                }
+            }
+        }, "ws://localhost:" + port + "/ws?matchId=" + bigMatchId + "&since=0").get(10, TimeUnit.SECONDS);
+
+        boolean gotAllBig = bigLatch.await(15, TimeUnit.SECONDS);
+        bigWs.close();
+        assertTrue(gotAllBig, "Expected all " + totalBigBalls + " replayed balls, got " + bigSeqs.size());
+        assertEquals(totalBigBalls, bigSeqs.size());
+        for (int i = 0; i < bigSeqs.size(); i++) {
+            assertEquals(i + 1, bigSeqs.get(i), "Ball seq out of order at index " + i);
+        }
     }
 
     private HttpHeaders bearer(String token) {

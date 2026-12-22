@@ -92,9 +92,20 @@ public class ChatAndAskController {
     @PostMapping("/ask")
     public Map<String, Object> ask(
             @PathVariable String id,
-            @RequestBody Map<String, String> body) {
+            @RequestBody Map<String, String> body,
+            HttpServletRequest request) {
         CricketMatch match = matchRepository.findById(id)
                 .orElseThrow(() -> new ApiException(HttpStatus.NOT_FOUND, "MATCH_NOT_FOUND", "Match not found"));
+
+        // Rate limit /ask to 10 requests per minute per client IP
+        String clientIp = extractClientIp(request);
+        String rateKey = "ask:" + clientIp;
+        if (!rateLimitService.allow(rateKey, 10, 60_000L)) {
+            int retry = rateLimitService.retryAfterSeconds(rateKey, 60_000L);
+            throw new ApiException(HttpStatus.TOO_MANY_REQUESTS, "RATE_LIMITED",
+                    "Too many questions. Please wait " + retry + "s (limit: 10 questions per minute).");
+        }
+
         String question = body.getOrDefault("question", "").trim();
         if (question.isEmpty()) {
             throw new ApiException(HttpStatus.BAD_REQUEST, "INVALID_QUESTION", "Question is required");
@@ -106,6 +117,15 @@ public class ChatAndAskController {
         res.put("provider", aiService.activeProvider());
         res.put("groundedAtSeq", match.getLastSeq());
         return res;
+    }
+
+    private String extractClientIp(HttpServletRequest request) {
+        String forwarded = request.getHeader("X-Forwarded-For");
+        if (forwarded != null && !forwarded.isBlank()) {
+            return forwarded.split(",")[0].trim();
+        }
+        String ip = request.getRemoteAddr();
+        return ip == null ? "unknown" : ip;
     }
 
     private Map<String, Object> chatToDto(ChatMessage m) {

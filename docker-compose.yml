@@ -38,6 +38,8 @@ services:
       JWT_SECRET: ${JWT_SECRET:-replace-with-strong-64-char-secret}
       SIMULATOR_ENABLED: "true"
       GEMINI_API_KEY: ${GEMINI_API_KEY:-}
+      GEMINI_MODEL: ${GEMINI_MODEL:-gemini-3.6-flash}
+      AI_COMMENTARY_MAX_PER_MIN: ${AI_COMMENTARY_MAX_PER_MIN:-10}
       GROQ_API_KEY: ${GROQ_API_KEY:-}
       OPENROUTER_API_KEY: ${OPENROUTER_API_KEY:-}
     depends_on:
@@ -60,6 +62,8 @@ services:
       # Only one instance drives the background simulator; both fan out via Redis Pub/Sub!
       SIMULATOR_ENABLED: "false"
       GEMINI_API_KEY: ${GEMINI_API_KEY:-}
+      GEMINI_MODEL: ${GEMINI_MODEL:-gemini-3.6-flash}
+      AI_COMMENTARY_MAX_PER_MIN: ${AI_COMMENTARY_MAX_PER_MIN:-10}
       GROQ_API_KEY: ${GROQ_API_KEY:-}
       OPENROUTER_API_KEY: ${OPENROUTER_API_KEY:-}
     depends_on:

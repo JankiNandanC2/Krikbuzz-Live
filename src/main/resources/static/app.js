@@ -330,9 +330,13 @@
   }
 
   function upsertBall(ball, fromLive) {
+    const MAX_BALLS_IN_MEMORY = 100;
     if (state.balls.some((b) => b.seq === ball.seq)) return;
     state.balls.push(ball);
     state.balls.sort((a, b) => a.seq - b.seq);
+    if (state.balls.length > MAX_BALLS_IN_MEMORY) {
+      state.balls = state.balls.slice(-MAX_BALLS_IN_MEMORY);
+    }
     if (ball.seq > state.lastSeq) state.lastSeq = ball.seq;
     renderBallFeed();
     renderManhattan();
@@ -414,7 +418,8 @@
       $('offlineBanner').classList.remove('hidden');
     }
 
-    await Promise.all([loadBalls(0), loadChat(), loadLeaderboard(), loadMyPredictions()]);
+    const initialSince = Math.max(0, ((state.scorecard && state.scorecard.lastSeq) || 0) - 100);
+    await Promise.all([loadBalls(initialSince), loadChat(), loadLeaderboard(), loadMyPredictions()]);
     connectWs();
   }
 

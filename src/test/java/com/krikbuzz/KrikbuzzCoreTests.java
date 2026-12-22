@@ -138,6 +138,23 @@ class KrikbuzzCoreTests {
     }
 
     @Test
+    void askRefusesOutOfScopeBeforeCallingLlmAndRateLimitsPerIp() {
+        // Fake non-empty Gemini key that would throw/fail if actually called over the network
+        AiService ai = new AiService(mapper, "fake-key-must-not-be-called", "gemini-3.6-flash", "", "", "", "", 1000, 10);
+        CricketMatch match = new CricketMatch("demo", "IND vs AUS", "India", "IND", "Australia", "AUS", "Wankhede", 5, true);
+        String ans = ai.askTheMatch(match, Map.of(), "Who will win this match?");
+        assertEquals(AiService.OUT_OF_SCOPE_REFUSAL, ans);
+        assertEquals("gemini", ai.activeProvider());
+        assertEquals("gemini-3.6-flash", ai.activeModel());
+
+        RateLimitService rl = new RateLimitService();
+        for (int i = 0; i < 10; i++) {
+            assertTrue(rl.allow("ask:127.0.0.1", 10, 60_000L));
+        }
+        assertFalse(rl.allow("ask:127.0.0.1", 10, 60_000L), "11th /ask request within 60s must be blocked");
+    }
+
+    @Test
     void productionSecurityValidatorFailsOnDefaults() {
         // Non-prod allows dev defaults
         assertDoesNotThrow(() -> StartupSecurityValidator.validate(false,

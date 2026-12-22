@@ -37,6 +37,7 @@ public class RealtimeHub extends TextWebSocketHandler {
     private static final Logger log = LoggerFactory.getLogger(RealtimeHub.class);
     public static final String REDIS_CHANNEL_PREFIX = "krikbuzz:match:";
     private static final int MAX_OUTBOUND_QUEUE = 128;
+    private static final int REPLAY_BATCH_SIZE = 50;
 
     private final BallEventRepository ballEventRepository;
     private final MatchRepository matchRepository;
@@ -90,10 +91,13 @@ public class RealtimeHub extends TextWebSocketHandler {
         rooms.computeIfAbsent(matchId, k -> new CopyOnWriteArraySet<>()).add(state);
 
         try {
+            // Replay missed balls in batches, waiting for each batch to send directly.
+            // Never close a client for being slow while replaying; 128-msg limit applies only to live messages.
             List<BallEvent> missed = ballEventRepository
                     .findByMatchIdAndSeqGreaterThanOrderBySeqAsc(matchId, since);
-            for (BallEvent b : missed) {
-                enqueueBallIfNew(state, scorecardService.ballToDto(b), b.getSeq());
+            for (int i = 0; i < missed.size(); i += REPLAY_BATCH_SIZE) {
+                int end = Math.min(missed.size(), i + REPLAY_BATCH_SIZE);
+                sendReplayBatch(state, missed.subList(i, end));
             }
 
             Optional<CricketMatch> matchOpt = matchRepository.findById(matchId);
@@ -101,7 +105,7 @@ public class RealtimeHub extends TextWebSocketHandler {
                 Map<String, Object> snap = new LinkedHashMap<>();
                 snap.put("type", "scorecard");
                 snap.put("data", scorecardService.computeScorecard(matchOpt.get()));
-                enqueue(state, mapper.writeValueAsString(snap));
+                sendDirect(state, mapper.writeValueAsString(snap));
             }
         } catch (Exception e) {
             log.warn("Replay error for session {} match {}: {}", session.getId(), matchId, e.getMessage());
@@ -182,16 +186,32 @@ public class RealtimeHub extends TextWebSocketHandler {
         }
     }
 
-    private void enqueueBallIfNew(ClientState state, Map<String, Object> dto, int seq) {
-        try {
-            String json = mapper.writeValueAsString(dto);
+    private void sendReplayBatch(ClientState state, List<BallEvent> batch) {
+        for (BallEvent b : batch) {
+            if (!state.session.isOpen()) return;
+            int seq = b.getSeq();
             synchronized (state) {
-                if (seq <= state.lastSentSeq) return;
+                if (seq <= state.lastSentSeq) continue;
                 state.lastSentSeq = seq;
             }
-            enqueue(state, json);
-        } catch (Exception e) {
-            log.warn("Failed to enqueue replay ball: {}", e.getMessage());
+            try {
+                String json = mapper.writeValueAsString(scorecardService.ballToDto(b));
+                sendDirect(state, json);
+            } catch (Exception e) {
+                log.warn("Failed to send replay ball seq={}: {}", seq, e.getMessage());
+                return;
+            }
+        }
+    }
+
+    private void sendDirect(ClientState state, String json) {
+        if (!state.session.isOpen()) return;
+        synchronized (state.sendLock) {
+            try {
+                state.session.sendMessage(new TextMessage(json));
+            } catch (Exception e) {
+                log.debug("Direct WS send failed for session {}: {}", state.session.getId(), e.getMessage());
+            }
         }
     }
 
@@ -236,7 +256,9 @@ public class RealtimeHub extends TextWebSocketHandler {
             while ((msg = state.outbound.poll()) != null) {
                 if (!state.session.isOpen()) break;
                 try {
-                    state.session.sendMessage(new TextMessage(msg));
+                    synchronized (state.sendLock) {
+                        state.session.sendMessage(new TextMessage(msg));
+                    }
                 } catch (Exception e) {
                     log.debug("WS send failed for session {}: {}", state.session.getId(), e.getMessage());
                     break;
@@ -258,6 +280,7 @@ public class RealtimeHub extends TextWebSocketHandler {
         final List<BufferedMessage> pendingLive = new ArrayList<>();
         final BlockingQueue<String> outbound = new ArrayBlockingQueue<>(MAX_OUTBOUND_QUEUE);
         final AtomicBoolean draining = new AtomicBoolean(false);
+        final Object sendLock = new Object();
 
         ClientState(WebSocketSession session, String matchId, int since) {
             this.session = session;

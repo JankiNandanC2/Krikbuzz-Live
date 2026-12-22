@@ -9,6 +9,7 @@ import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Service;
 
+import jakarta.annotation.PostConstruct;
 import java.net.URI;
 import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
@@ -70,11 +71,35 @@ public class AiService {
         this.httpClient = HttpClient.newBuilder().connectTimeout(this.timeout).build();
     }
 
+    public static final String OUT_OF_SCOPE_REFUSAL =
+            "I can only answer using the live match data available here, and that information isn't in the stored match feed.";
+
     public String activeProvider() {
         if (!geminiKey.isEmpty()) return "gemini";
         if (!groqKey.isEmpty()) return "groq";
         if (!openRouterKey.isEmpty()) return "openrouter";
         return "deterministic-grounded";
+    }
+
+    public String activeModel() {
+        if (!geminiKey.isEmpty()) return geminiModel;
+        if (!groqKey.isEmpty()) return groqModel;
+        if (!openRouterKey.isEmpty()) return openRouterModel;
+        return "deterministic-fallback";
+    }
+
+    @PostConstruct
+    public void logAiConfig() {
+        log.info("Krikbuzz AI configured: provider={}, model={}, commentaryMaxPerMin={}",
+                activeProvider(), activeModel(), maxCommentaryPerMinute);
+    }
+
+    public static boolean isOutOfScope(String question) {
+        String ql = question == null ? "" : question.toLowerCase(Locale.ROOT);
+        return ql.contains("weather") || ql.contains("rain") || ql.contains("toss") || ql.contains("umpire")
+                || ql.contains("career") || ql.contains("world cup") || ql.contains("who will win")
+                || ql.contains("predict") || ql.contains("pitch") || ql.contains("stadium capacity")
+                || ql.contains("president") || ql.contains("stock") || ql.contains("recipe");
     }
 
     public boolean allowCommentaryLlmCall() {
@@ -160,6 +185,11 @@ public class AiService {
         }
         String q = question.trim();
 
+        // Run out-of-scope refusal check BEFORE calling the AI (saves latency & quota!)
+        if (isOutOfScope(q)) {
+            return OUT_OF_SCOPE_REFUSAL;
+        }
+
         if (hasLlm()) {
             try {
                 String factsJson = mapper.writeValueAsString(scorecard);
@@ -197,11 +227,8 @@ public class AiService {
         allBowlers.addAll((List<Map<String, Object>>) inn2.getOrDefault("bowlers", List.of()));
 
         // Refuse out-of-scope questions first
-        if (ql.contains("weather") || ql.contains("rain") || ql.contains("toss") || ql.contains("umpire")
-                || ql.contains("career") || ql.contains("world cup") || ql.contains("who will win")
-                || ql.contains("predict") || ql.contains("pitch") || ql.contains("stadium capacity")
-                || ql.contains("president") || ql.contains("stock") || ql.contains("recipe")) {
-            return "I can only answer using the live match data available here, and that information isn't in the stored match feed.";
+        if (isOutOfScope(ql)) {
+            return OUT_OF_SCOPE_REFUSAL;
         }
 
         // Check player-specific names BEFORE generic keywords like "score" (e.g., "What did Kohli score?")

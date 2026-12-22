@@ -27,6 +27,7 @@ public class HealthController {
         res.put("status", "ok");
         res.put("service", "krikbuzz-live");
         res.put("aiProvider", aiService.activeProvider());
+        res.put("aiModel", aiService.activeModel());
         res.put("wsClients", realtimeHub.getTotalConnectedClients());
         return res;
     }
