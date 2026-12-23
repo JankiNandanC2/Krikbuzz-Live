@@ -114,6 +114,15 @@
 
             <div class="cb-status-line" id="statusText">Waiting for first delivery...</div>
 
+            <!-- Compact Live Key Stats Strip (100% real computed data) -->
+            <div class="key-stats-strip" aria-label="Live innings key statistics">
+              <div class="ks-item"><span>4s</span><strong id="ksFours">0</strong></div>
+              <div class="ks-item"><span>6s</span><strong id="ksSixes">0</strong></div>
+              <div class="ks-item"><span>Extras</span><strong id="ksExtras">0</strong></div>
+              <div class="ks-item"><span>Last 6</span><strong id="ksLast6">0</strong></div>
+              <div class="ks-item"><span>Balls left</span><strong id="ksBallsLeft">30</strong></div>
+            </div>
+
             <!-- Current Over Deliveries -->
             <div class="recent-strip" aria-label="This over deliveries">
               <span class="strip-label" id="thisOverLabel">This over:</span>
@@ -195,11 +204,17 @@
           </div>
         </section>
 
-        <!-- Full Scorecard -->
+        <!-- Full Scorecard with Innings 1 / Innings 2 Toggle -->
         <section id="panel-scorecard" class="card tab-panel desktop-always" role="tabpanel">
-          <div class="card-header">
-            <h2>Match Scorecard</h2>
-            <span class="muted" id="scExtras">Extras: 0</span>
+          <div class="card-header sc-header-wrap">
+            <div>
+              <h2>Match Scorecard</h2>
+              <span class="muted" id="scExtras">Extras: 0</span>
+            </div>
+            <div class="inn-toggle" role="tablist" aria-label="Select innings scorecard">
+              <button class="inn-btn active" data-inn="1" type="button" role="tab" aria-selected="true" id="innTab1">1st Inn</button>
+              <button class="inn-btn" data-inn="2" type="button" role="tab" aria-selected="false" id="innTab2">2nd Inn</button>
+            </div>
           </div>
           <div class="table-wrap">
             <table class="stat-table" aria-label="Batting scorecard">

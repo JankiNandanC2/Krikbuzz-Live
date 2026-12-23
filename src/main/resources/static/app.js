@@ -17,6 +17,7 @@
     pingTimer: null,
     commentaryFilter: 'all',
     prevRuns: null,
+    selectedScorecardInn: null,
   };
 
   const $ = (id) => document.getElementById(id);
@@ -201,23 +202,38 @@
     $('rrrBox').style.display = sc.requiredRunRate != null ? '' : 'none';
     if (sc.requiredRunRate != null) $('scoreRrr').textContent = Number(sc.requiredRunRate).toFixed(2);
 
-    // Current over balls ribbon
+    // Current over deliveries + remaining empty legal ball slots (TV broadcast style)
     const curOverBalls = sc.currentOverBalls || [];
     const pills = $('currentOverPills');
     pills.innerHTML = '';
     const displayOver = curOverBalls.length ? curOverBalls[0].over : (sc.currentOver || 1);
     $('thisOverLabel').textContent = `Over ${displayOver}:`;
-    if (!curOverBalls.length) {
-      pills.innerHTML = '<span class="muted">Starting...</span>';
-    } else {
-      for (const b of curOverBalls) {
-        const sp = document.createElement('span');
-        sp.className = 'ball-badge ' + badgeClass(b);
-        sp.textContent = b.badge ?? b.runs;
-        sp.title = `${b.overLabel}: ${b.batter} — ${b.commentary || ''}`;
-        pills.appendChild(sp);
-      }
+    let legalInOver = 0;
+    for (const b of curOverBalls) {
+      if (b.legal) legalInOver++;
+      const sp = document.createElement('span');
+      sp.className = 'ball-badge ' + badgeClass(b);
+      sp.textContent = b.badge ?? b.runs;
+      sp.title = `${b.overLabel}: ${b.batter} — ${b.commentary || ''}`;
+      pills.appendChild(sp);
     }
+    for (let slot = legalInOver + 1; slot <= 6; slot++) {
+      const empty = document.createElement('span');
+      empty.className = 'ball-slot-empty';
+      empty.setAttribute('aria-hidden', 'true');
+      pills.appendChild(empty);
+    }
+
+    // Live key-stats strip
+    const activeForStrip = isInn2 ? inn2 : inn1;
+    const maxLegal = Number(sc.oversPerInnings || 5) * 6;
+    const ballsLeft = Math.max(0, maxLegal - Number(activeForStrip?.legalBalls || 0));
+    const recent6Runs = (sc.recentBalls || []).slice(-6).reduce((acc, b) => acc + Number(b.runs || 0), 0);
+    $('ksFours').textContent = activeForStrip?.fours ?? 0;
+    $('ksSixes').textContent = activeForStrip?.sixes ?? 0;
+    $('ksExtras').textContent = activeForStrip?.extras ?? 0;
+    $('ksLast6').textContent = recent6Runs;
+    $('ksBallsLeft').textContent = ballsLeft;
 
     $('predTargetOver').textContent = sc.openPredictionOver > 0
       ? `Inn ${sc.currentInnings} · Over ${sc.openPredictionOver} open`
@@ -259,9 +275,27 @@
       ? `<div>${escapeHtml(curBowl.name)}</div><div class="mini-sub">${curBowl.wickets}/${curBowl.runs} (${curBowl.overs} ov) · Econ ${curBowl.economy}</div>`
       : '<span class="muted">Awaiting delivery...</span>';
 
-    $('battersBody').innerHTML = batters.length
-      ? batters.map((bt) => {
-          const isStriker = !bt.out && activeInn?.striker === bt.name;
+    // Scorecard Innings toggle (1st / 2nd)
+    const inn2Available = isInn2 || ((inn2?.legalBalls || 0) > 0);
+    $('innTab1').textContent = `${sc.teamAShort} (${inn1?.runs ?? 0}/${inn1?.wickets ?? 0})`;
+    $('innTab2').textContent = inn2Available ? `${sc.teamBShort} (${inn2?.runs ?? 0}/${inn2?.wickets ?? 0})` : `${sc.teamBShort}`;
+    $('innTab2').disabled = !inn2Available;
+    const viewInnNum = state.selectedScorecardInn && (state.selectedScorecardInn === 1 || inn2Available)
+      ? state.selectedScorecardInn
+      : (isInn2 ? 2 : 1);
+    $('innTab1').classList.toggle('active', viewInnNum === 1);
+    $('innTab1').setAttribute('aria-selected', viewInnNum === 1 ? 'true' : 'false');
+    $('innTab2').classList.toggle('active', viewInnNum === 2);
+    $('innTab2').setAttribute('aria-selected', viewInnNum === 2 ? 'true' : 'false');
+
+    const viewInn = viewInnNum === 2 ? inn2 : inn1;
+    const scBatters = viewInn?.batters || [];
+    const scBowlers = viewInn?.bowlers || [];
+    $('scExtras').textContent = `Extras: ${viewInn?.extras ?? 0}`;
+
+    $('battersBody').innerHTML = scBatters.length
+      ? scBatters.map((bt) => {
+          const isStriker = !bt.out && viewInn?.striker === bt.name && viewInnNum === (isInn2 ? 2 : 1);
           return `<tr>
             <td>${escapeHtml(bt.name)}${bt.out ? ' <span class="muted">(out)</span>' : (isStriker ? '*' : '')}</td>
             <td><strong>${bt.runs}</strong></td><td>${bt.balls}</td><td>${bt.fours}</td><td>${bt.sixes}</td><td>${bt.strikeRate}</td>
@@ -269,8 +303,8 @@
         }).join('')
       : '<tr><td colspan="6" class="muted">No batting data yet</td></tr>';
 
-    $('bowlersBody').innerHTML = bowlers.length
-      ? bowlers.map((bw) => `<tr>
+    $('bowlersBody').innerHTML = scBowlers.length
+      ? scBowlers.map((bw) => `<tr>
           <td>${escapeHtml(bw.name)}</td>
           <td>${bw.overs}</td><td>${bw.runs}</td><td><strong>${bw.wickets}</strong></td><td>${bw.economy}</td>
         </tr>`).join('')
@@ -315,8 +349,9 @@
           </div>
         `);
       }
+      const rowCls = b.wicket ? 'fi-wicket' : (b.runsBatter === 6 ? 'fi-six' : (b.runsBatter === 4 ? 'fi-four' : ''));
       html.push(`
-        <div class="feed-item">
+        <div class="feed-item ${rowCls}">
           <div class="feed-over">${escapeHtml(b.overLabel)}</div>
           <div class="ball-badge ${badgeClass(b)}">${escapeHtml(b.badge ?? b.runs)}</div>
           <div class="feed-body">
@@ -501,6 +536,13 @@
     };
     ws.onerror = () => ws.close();
   }
+
+  document.querySelectorAll('.inn-btn').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      state.selectedScorecardInn = Number(btn.dataset.inn);
+      if (state.scorecard) renderScorecard(state.scorecard);
+    });
+  });
 
   document.querySelectorAll('.filter-chip').forEach((chip) => {
     chip.addEventListener('click', () => {
