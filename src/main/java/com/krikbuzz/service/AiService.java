@@ -54,7 +54,7 @@ public class AiService {
             @Value("${krikbuzz.ai.gemini-api-key:}") String geminiKey,
             @Value("${krikbuzz.ai.gemini-model:gemini-3.6-flash}") String geminiModel,
             @Value("${krikbuzz.ai.groq-api-key:}") String groqKey,
-            @Value("${krikbuzz.ai.groq-model:llama-3.1-8b-instant}") String groqModel,
+            @Value("${krikbuzz.ai.groq-model:openai/gpt-oss-120b}") String groqModel,
             @Value("${krikbuzz.ai.openrouter-api-key:}") String openRouterKey,
             @Value("${krikbuzz.ai.openrouter-model:meta-llama/llama-3.1-8b-instruct:free}") String openRouterModel,
             @Value("${krikbuzz.ai.timeout-ms:4500}") long timeoutMs,
@@ -197,11 +197,12 @@ public class AiService {
                         "Rules:\n" +
                         "1. NEVER invent, guess, or estimate any number, stat, player, or event not explicitly present in the JSON.\n" +
                         "2. If the question asks about something NOT in the match data (e.g., weather, toss, career stats, future predictions, unrelated topics, umpires, pitch report), politely refuse by saying: \"I can only answer using the live match data available here, and that information isn't in the stored match feed.\"\n" +
-                        "3. Keep the answer concise (1-3 sentences) and cite exact numbers from the JSON.";
+                        "3. Keep the answer concise (1-3 sentences) and cite exact numbers from the JSON.\n" +
+                        "4. Plain text only — do not output JSON path citations, markdown, or 【...】 tags.";
                 String user = "MATCH_DATA_JSON:\n" + factsJson + "\n\nQUESTION: " + q;
                 String reply = callLlm(system, user);
                 if (reply != null && !reply.isBlank()) {
-                    return reply.trim();
+                    return reply.replaceAll("【[^】]*】", "").trim();
                 }
                 log.warn("LLM ask returned empty reply (provider={})", activeProvider());
             } catch (Exception e) {

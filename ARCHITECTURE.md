@@ -10,7 +10,7 @@ flowchart LR
     Sim["MatchSimulatorService<br/>(2.5s continuous tick, per-match lock)"]
     DB[("H2 (local) / PostgreSQL (prod)<br/>users, matches, ball_events,<br/>predictions, chat_messages")]
     Redis[("Redis Pub/Sub (Optional G1)<br/>krikbuzz:match:*")]
-    LLM["External LLM (Optional)<br/>Gemini 3.6 Flash / Groq / OpenRouter"]
+    LLM["External LLM (Optional)<br/>Groq (openai/gpt-oss-120b) / Gemini / OpenRouter"]
 
     Client -->|HTTPS REST + Bearer JWT| API
     Client <-->|WSS /ws| WS

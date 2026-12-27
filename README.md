@@ -13,7 +13,7 @@ A real-time, mobile-first cricket match centre built with **Java Spring Boot 3.4
 | **M3** Realtime & replay | ✅ Done | Native WebSocket `/ws?matchId=<id>&since=<seq>`, post-commit broadcasts, ordered replay-before-live buffer with dedup, bounded per-session outbound queues (slow-client isolation), and per-match mutex preventing duplicate `seq`. |
 | **M4** Predictions & leaderboard | ✅ Done | Buckets `0-5`, `6-10`, `11+`, locked when the over starts, DB unique constraint prevents double picks, automatic end-of-over scoring (`+10` exact, `+3` adjacent). |
 | **M5** Fan chat | ✅ Done | Realtime WS broadcast, sliding-window rate limit (`5 msgs / 10s` → HTTP `429`), AI moderation (`HTTP 422`) tuned to avoid false positives on cricket terms (`die`, `mc`, `bc`, `MCG`). |
-| **M6** Grounded AI | ✅ Done | Rate-limited async non-blocking ball commentary + strict data-only "Ask the match" Q&A (matches player names before generic `"score"` word). Supports Gemini (`gemini-3.6-flash`), Groq, OpenRouter, or deterministic fallback. |
+| **M6** Grounded AI | ✅ Done | Rate-limited async non-blocking ball commentary + strict data-only "Ask the match" Q&A (matches player names before generic `"score"` word). Supports Groq (`openai/gpt-oss-120b`), Gemini (`gemini-3.6-flash`), OpenRouter, or deterministic fallback. |
 | **M7** Product quality | ✅ Done | Cricbuzz-style responsive UI (light default + dark mode toggle), SVG icons, sticky mobile scoreboard + tabs directly below, loading/empty/error states, ARIA live regions, keyboard focus rings. |
 | **G1** Redis Pub/Sub scaling | ✅ Done | Multi-instance WS fan-out via `REDIS_ENABLED=true` with runnable `docker-compose.yml` (`app1` + `app2` + Nginx + Redis + Postgres). |
 | **G2** AI innings summary | ✅ Done | Instant grounded 3-highlight summary on innings end, enriched asynchronously by LLM when configured. |
@@ -70,17 +70,19 @@ docker compose up --build
 Starts `app1` (simulator enabled) and `app2` (simulator disabled) behind Nginx on `http://localhost:8080`, sharing PostgreSQL and Redis Pub/Sub.
 
 ### Single-Container Deployment (Render / Railway / Fly.io)
+> **Supabase / Neon Note:** Use **Session pooler (port `5432`)** on Supabase (avoid IPv6-only direct hosts on free-tier PaaS) and convert the URI to JDBC format (`jdbc:postgresql://...`).
+
 ```bash
 docker build -t krikbuzz-live .
 docker run -p 8080:8080 \
   -e SPRING_PROFILES_ACTIVE=prod \
-  -e DATABASE_URL="jdbc:postgresql://<host>:<port>/<db>?sslmode=require" \
+  -e DATABASE_URL="jdbc:postgresql://<host>:5432/<db>?sslmode=require" \
   -e DATABASE_USERNAME="<user>" \
   -e DATABASE_PASSWORD="<password>" \
   -e JWT_SECRET="<64-char-random-secret>" \
   -e ADMIN_PASSWORD="<strong-admin-password>" \
-  -e GEMINI_API_KEY="<optional-key>" \
-  -e GEMINI_MODEL="gemini-3.6-flash" \
+  -e GROQ_API_KEY="<optional-groq-key>" \
+  -e GROQ_MODEL="openai/gpt-oss-120b" \
   krikbuzz-live
 ```
 
